@@ -32,8 +32,7 @@ use crate::{
 };
 
 const HISTORY_LIMIT: usize = 60;
-const LIST_CONTROLS: &str = "↑/↓ Select   Enter/→ Open   q Quit";
-const CHAT_CONTROLS: &str = "i Write   ↑/↓ Scroll   PgUp/PgDn Page   End Latest   Esc/← Chats";
+const BROWSE_CONTROLS: &str = "↑/↓ Chats   Enter/→ Write   PgUp/PgDn Scroll   End Latest   q Quit";
 const OUTGOING_BACKGROUND: Color = Color::Rgb(26, 91, 83);
 const INCOMING_BACKGROUND: Color = Color::Rgb(49, 56, 69);
 
@@ -180,30 +179,18 @@ async fn run(
                             }
                             _ => composer.edit(key),
                         }
-                    } else if chat.timeline.is_some() {
-                        match key.code {
-                            KeyCode::Char('q') => return Ok(()),
-                            KeyCode::Esc | KeyCode::Left => chat.set_timeline(None),
-                            KeyCode::Char('i') => chat.editing = true,
-                            KeyCode::Up | KeyCode::Char('k') => {
-                                chat.lines_from_end = chat.lines_from_end.saturating_add(1);
-                            }
-                            KeyCode::Down | KeyCode::Char('j') => {
-                                chat.lines_from_end = chat.lines_from_end.saturating_sub(1);
-                            }
-                            KeyCode::PageUp => chat.lines_from_end = chat.lines_from_end.saturating_add(12),
-                            KeyCode::PageDown => chat.lines_from_end = chat.lines_from_end.saturating_sub(12),
-                            KeyCode::End => chat.lines_from_end = 0,
-                            _ => continue,
-                        }
                     } else {
                         match key.code {
                             KeyCode::Char('q') => return Ok(()),
                             KeyCode::Up | KeyCode::Char('k') => chat.select_room(-1),
                             KeyCode::Down | KeyCode::Char('j') => chat.select_room(1),
-                            KeyCode::Enter | KeyCode::Right if key.kind == KeyEventKind::Press => {
-                                chat.set_timeline(chat.selected_room());
+                            KeyCode::Enter | KeyCode::Right | KeyCode::Char('i')
+                                if key.kind == KeyEventKind::Press && chat.timeline.is_some() => {
+                                chat.editing = true;
                             }
+                            KeyCode::PageUp => chat.lines_from_end = chat.lines_from_end.saturating_add(12),
+                            KeyCode::PageDown => chat.lines_from_end = chat.lines_from_end.saturating_sub(12),
+                            KeyCode::End => chat.lines_from_end = 0,
                             _ => continue,
                         }
                     }
@@ -276,7 +263,11 @@ async fn run(
             },
         }
 
-        if let Some(room) = chat.timeline
+        let selected = chat.selected_room();
+        if selected != chat.timeline {
+            chat.set_timeline(selected);
+        }
+        if let Some(room) = selected
             && chat.history.is_none()
             && !chat.history_loaded
         {
@@ -311,7 +302,6 @@ impl Chat {
         self.editing = false;
         self.messages.clear();
         self.deleted_while_loading.clear();
-        self.history = None;
         self.history_loaded = false;
         self.lines_from_end = 0;
     }
@@ -333,9 +323,6 @@ impl Chat {
                 self.rooms.retain(|room| room.id != chat_id);
                 self.composers.remove(&chat_id);
                 self.reselect(selected);
-                if self.timeline == Some(chat_id) {
-                    self.set_timeline(None);
-                }
             }
             helper::Event::User { user } => {
                 self.users.insert(user.id, clean(&user.name, 255, false));
@@ -500,10 +487,10 @@ impl Chat {
         let [rooms, conversation] =
             Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)])
                 .areas(content);
-        let list_title = if self.timeline.is_none() {
-            Line::styled(" Chats ", Modifier::BOLD)
-        } else {
+        let list_title = if self.editing {
             Line::from(" Chats ")
+        } else {
+            Line::styled(" Chats ", Modifier::BOLD)
         };
         let list = List::new(self.rooms.iter().map(|room| {
             let network = match room.network {
@@ -581,13 +568,11 @@ impl Chat {
         let footer_text = if let Some(error) = send_error {
             error
         } else if self.editing {
-            "Enter Send   Esc Back to conversation"
+            "Enter Send   Esc Back to chats"
         } else if !self.status.is_empty() {
             &self.status
-        } else if room.is_some() {
-            CHAT_CONTROLS
         } else {
-            LIST_CONTROLS
+            BROWSE_CONTROLS
         };
         frame.render_widget(Paragraph::new(footer_text), footer);
     }

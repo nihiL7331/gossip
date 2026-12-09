@@ -87,7 +87,7 @@ impl Composer {
         }
 
         if self.text.is_empty() && !editing {
-            frame.render_widget(Paragraph::new("Press i to write"), inner);
+            frame.render_widget(Paragraph::new("Press Enter to write"), inner);
             return;
         }
 
