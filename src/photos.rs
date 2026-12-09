@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, HashSet},
-    env,
     fs::File,
     future,
     io::BufReader,
@@ -56,26 +55,8 @@ pub struct Photos {
 
 impl Photos {
     pub fn new(root: PathBuf) -> Self {
-        let terminal = env::var("TERM");
-        let advertises_kitty = matches!(terminal.as_deref(), Ok("xterm-kitty" | "xterm-ghostty"))
-            || (env::var_os("KITTY_WINDOW_ID").is_some() && env::var_os("TMUX").is_none());
-        // A probe that times out can leave a reader waiting on stdin.
-        let picker = advertises_kitty
-            .then(|| {
-                Picker::from_query_stdio_with_options(QueryStdioOptions {
-                    timeout: Duration::from_millis(250),
-                    ..QueryStdioOptions::default()
-                })
-                .ok()
-            })
-            .flatten()
-            .filter(|picker| {
-                picker.protocol_type() == ProtocolType::Kitty
-                    && picker.font_size().width > 0
-                    && picker.font_size().height > 0
-            });
         Self {
-            picker,
+            picker: kitty_picker(),
             root,
             visible: Vec::new(),
             previews: HashMap::new(),
@@ -287,6 +268,96 @@ impl Photos {
             .take(CACHE_SIZE)
             .collect()
     }
+}
+
+#[cfg(unix)]
+fn kitty_picker() -> Option<Picker> {
+    use std::{
+        io::{self, Write},
+        time::Instant,
+    };
+
+    use ratatui_image::{
+        FontSize,
+        picker::cap_parser::{Parser, Response},
+    };
+    use rustix::event::{PollFd, PollFlags, poll};
+
+    let fallback = Picker::halfblocks();
+    let query = Parser::query(fallback.tmux_detected(), QueryStdioOptions::default());
+    {
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(query.as_bytes()).ok()?;
+        stdout.flush().ok()?;
+    }
+
+    // Read only within the probe deadline, before crossterm starts reading keys.
+    let input = io::stdin();
+    let mut fds = [PollFd::new(&input, PollFlags::IN)];
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut parser = Parser::default();
+    let mut kitty = false;
+    let mut cell = None;
+    'probe: while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let timeout = remaining.try_into().ok()?;
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) => break,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return None,
+            Ok(_) if !fds[0].revents().contains(PollFlags::IN) => break,
+            Ok(_) => {}
+        }
+        let mut byte = [0];
+        if rustix::io::read(&input, &mut byte).ok()? == 0 {
+            break;
+        }
+        for response in parser.push(char::from(byte[0])) {
+            match response {
+                Response::Kitty => kitty = true,
+                Response::CellSize(Some((width, height))) if width > 0 && height > 0 => {
+                    cell = Some(FontSize::new(width, height));
+                }
+                Response::Status => break 'probe,
+                _ => {}
+            }
+        }
+    }
+    if !kitty {
+        return None;
+    }
+    let size = cell
+        .or_else(|| {
+            let window = crossterm::terminal::window_size().ok()?;
+            let width = window.width.checked_div(window.columns)?;
+            let height = window.height.checked_div(window.rows)?;
+            (width > 0 && height > 0).then_some(FontSize::new(width, height))
+        })
+        .unwrap_or_else(|| fallback.font_size());
+    // The probe already supplied the cell size, so the picker only needs to encode.
+    #[allow(deprecated)]
+    let mut picker = Picker::from_fontsize(size);
+    picker.set_protocol_type(ProtocolType::Kitty);
+    Some(picker)
+}
+
+#[cfg(not(unix))]
+fn kitty_picker() -> Option<Picker> {
+    let terminal = std::env::var("TERM");
+    let advertises_kitty = matches!(terminal.as_deref(), Ok("xterm-kitty" | "xterm-ghostty"))
+        || (std::env::var_os("KITTY_WINDOW_ID").is_some() && std::env::var_os("TMUX").is_none());
+    if !advertises_kitty {
+        return None;
+    }
+    Picker::from_query_stdio_with_options(QueryStdioOptions {
+        timeout: Duration::from_millis(250),
+        ..QueryStdioOptions::default()
+    })
+    .ok()
+    .filter(|picker| {
+        picker.protocol_type() == ProtocolType::Kitty
+            && picker.font_size().width > 0
+            && picker.font_size().height > 0
+    })
 }
 
 fn decode(root: &Path, path: &Path) -> Option<DynamicImage> {
