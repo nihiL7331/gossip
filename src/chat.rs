@@ -6,7 +6,13 @@ use std::{
     path::PathBuf,
 };
 
-use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::{
+    event::{
+        DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEventKind,
+        KeyModifiers,
+    },
+    execute,
+};
 use futures_util::StreamExt;
 use ratatui::{
     DefaultTerminal, Frame,
@@ -18,16 +24,24 @@ use ratatui::{
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::helper::{self, AccountState, Conversation, Helper, Message, Network};
+use crate::{
+    composer::{Composer, Send},
+    helper::{self, AccountState, Conversation, Helper, Message, MessageState, Network},
+};
 
 const HISTORY_LIMIT: usize = 60;
-const CONTROLS: &str = "↑/↓ Chats   PgUp/PgDn Scroll   End Latest   q Quit";
+const CONTROLS: &str = "i Write   ↑/↓ Chats   PgUp/PgDn Scroll   End Latest   q Quit";
 const OUTGOING_BACKGROUND: Color = Color::Rgb(26, 91, 83);
 const INCOMING_BACKGROUND: Color = Color::Rgb(49, 56, 69);
 
 #[derive(Deserialize)]
 struct History {
     messages: Vec<Message>,
+}
+
+#[derive(Deserialize)]
+struct SendReceipt {
+    message_id: i64,
 }
 
 #[derive(Default)]
@@ -42,6 +56,8 @@ struct Chat {
     history_loaded: bool,
     lines_from_end: usize,
     status: String,
+    composers: HashMap<i64, Composer>,
+    editing: bool,
 }
 
 pub fn start(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
@@ -102,7 +118,12 @@ pub fn start(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
         ]);
     }
 
-    let result = ratatui::run(|terminal| runtime.block_on(run(terminal, &mut helper, login)));
+    let result = ratatui::run(|terminal| {
+        execute!(std::io::stdout(), EnableBracketedPaste)?;
+        let result = runtime.block_on(run(terminal, &mut helper, login));
+        let restore = execute!(std::io::stdout(), DisableBracketedPaste);
+        result.and(restore.map_err(Into::into))
+    });
     runtime.block_on(helper.shutdown());
     result
 }
@@ -136,16 +157,44 @@ async fn run(
     loop {
         tokio::select! {
             event = keys.next() => match event.transpose()? {
-                Some(Event::Key(key)) if key.kind == KeyEventKind::Press => match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => return Ok(()),
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
-                    KeyCode::Up | KeyCode::Char('k') => chat.select_room(-1),
-                    KeyCode::Down | KeyCode::Char('j') => chat.select_room(1),
-                    KeyCode::PageUp => chat.lines_from_end = chat.lines_from_end.saturating_add(12),
-                    KeyCode::PageDown => chat.lines_from_end = chat.lines_from_end.saturating_sub(12),
-                    KeyCode::End => chat.lines_from_end = 0,
-                    _ => continue,
-                },
+                Some(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                        return Ok(());
+                    }
+                    if let Some(room) = chat.selected_room().filter(|_| chat.editing) {
+                        let composer = chat.composers.entry(room).or_default();
+                        match key.code {
+                            KeyCode::Esc => chat.editing = false,
+                            KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                                if let Some(text) = composer.message() {
+                                    let id = helper.request("send_text", json!({
+                                        "chat_id": room, "text": text,
+                                    })).await?;
+                                    composer.sending = Some(Send::Request(id));
+                                    composer.error = None;
+                                    chat.lines_from_end = 0;
+                                }
+                            }
+                            _ => composer.edit(key),
+                        }
+                    } else {
+                        match key.code {
+                            KeyCode::Esc | KeyCode::Char('q') => return Ok(()),
+                            KeyCode::Char('i') if chat.selected_room().is_some() => chat.editing = true,
+                            KeyCode::Up | KeyCode::Char('k') => chat.select_room(-1),
+                            KeyCode::Down | KeyCode::Char('j') => chat.select_room(1),
+                            KeyCode::PageUp => chat.lines_from_end = chat.lines_from_end.saturating_add(12),
+                            KeyCode::PageDown => chat.lines_from_end = chat.lines_from_end.saturating_sub(12),
+                            KeyCode::End => chat.lines_from_end = 0,
+                            _ => continue,
+                        }
+                    }
+                }
+                Some(Event::Paste(text)) if chat.editing => {
+                    if let Some(room) = chat.selected_room() {
+                        chat.composers.entry(room).or_default().paste(&text);
+                    }
+                }
                 Some(Event::Resize(..)) => {}
                 Some(_) => continue,
                 None => return Ok(()),
@@ -202,7 +251,7 @@ async fn run(
                         if let Some(error) = reply.error {
                             chat.status = clean(&error.message, 255, false);
                         }
-                    } else {
+                    } else if !chat.send_reply(reply) {
                         continue;
                     }
                 }
@@ -212,6 +261,7 @@ async fn run(
         let selected = chat.selected_room();
         if selected != chat.timeline {
             chat.timeline = selected;
+            chat.editing = false;
             chat.messages.clear();
             chat.deleted_while_loading.clear();
             chat.lines_from_end = 0;
@@ -262,6 +312,7 @@ impl Chat {
             helper::Event::ChatRemoved { chat_id } => {
                 let selected = self.selected_room();
                 self.rooms.retain(|room| room.id != chat_id);
+                self.composers.remove(&chat_id);
                 self.reselect(selected);
             }
             helper::Event::User { user } => {
@@ -271,9 +322,44 @@ impl Chat {
                     .values()
                     .any(|message| message.sender_id == Some(user.id));
             }
-            helper::Event::Message { message } if Some(message.chat_id) == self.timeline => {
+            helper::Event::Message { message }
+                if message.state == MessageState::Sent
+                    && Some(message.chat_id) == self.timeline =>
+            {
                 self.messages.insert(message.id, message);
                 self.trim_history();
+            }
+            helper::Event::MessageSent {
+                chat_id,
+                old_id,
+                message,
+            } => {
+                if self
+                    .composers
+                    .get(&chat_id)
+                    .and_then(|composer| composer.sending)
+                    == Some(Send::Message(old_id))
+                {
+                    self.composers.remove(&chat_id);
+                }
+                if Some(chat_id) != self.timeline {
+                    return false;
+                }
+                self.messages.insert(message.id, message);
+                self.trim_history();
+            }
+            helper::Event::MessageFailed {
+                chat_id,
+                old_id,
+                error,
+            } => {
+                if let Some(composer) = self.composers.get_mut(&chat_id)
+                    && composer.sending == Some(Send::Message(old_id))
+                {
+                    composer.fail(clean(&error, 255, false));
+                    return Some(chat_id) == self.timeline;
+                }
+                return false;
             }
             helper::Event::MessageDeleted {
                 chat_id,
@@ -308,7 +394,8 @@ impl Chat {
         } else if let Some(result) = reply.result {
             let history: History = serde_json::from_value(result)?;
             for message in history.messages {
-                if Some(message.chat_id) == self.timeline
+                if message.state == MessageState::Sent
+                    && Some(message.chat_id) == self.timeline
                     && !self.deleted_while_loading.contains(&message.id)
                 {
                     self.messages.entry(message.id).or_insert(message);
@@ -324,6 +411,27 @@ impl Chat {
         while self.messages.len() > HISTORY_LIMIT {
             self.messages.pop_first();
         }
+    }
+
+    fn send_reply(&mut self, reply: helper::Reply) -> bool {
+        let Some(composer) = self
+            .composers
+            .values_mut()
+            .find(|composer| composer.sending == Some(Send::Request(reply.id)))
+        else {
+            return false;
+        };
+        if let Some(error) = reply.error {
+            composer.fail(clean(&error.message, 255, false));
+        } else if let Some(receipt) = reply
+            .result
+            .and_then(|result| serde_json::from_value::<SendReceipt>(result).ok())
+        {
+            composer.sending = Some(Send::Message(receipt.message_id));
+        } else {
+            composer.fail("The helper did not confirm the send request".into());
+        }
+        true
     }
 
     fn message_lines(&self, message: &Message, width: usize) -> Vec<Line<'static>> {
@@ -362,7 +470,7 @@ impl Chat {
     fn draw(&mut self, frame: &mut Frame<'_>) {
         let [content, footer] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
-        let [rooms, timeline] =
+        let [rooms, conversation] =
             Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)])
                 .areas(content);
         let list = List::new(self.rooms.iter().map(|room| {
@@ -382,6 +490,14 @@ impl Chat {
             .selected
             .selected()
             .and_then(|index| self.rooms.get(index));
+        let composer_height = if room.is_some() && conversation.height >= 6 {
+            3
+        } else {
+            0
+        };
+        let [timeline, input] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(composer_height)])
+                .areas(conversation);
         let title = room.map_or(" Messages ", |room| room.title.as_str());
         let block = Block::bordered().title(title);
         let inner = block.inner(timeline);
@@ -412,7 +528,18 @@ impl Chat {
             };
             frame.render_widget(Paragraph::new(lines), inner);
         }
-        let footer_text = if self.status.is_empty() {
+        let composer = room.and_then(|room| self.composers.get(&room.id));
+        if composer_height > 0 {
+            composer
+                .unwrap_or(&Composer::default())
+                .draw(frame, input, self.editing);
+        }
+        let send_error = composer.and_then(|composer| composer.error.as_deref());
+        let footer_text = if let Some(error) = send_error {
+            error
+        } else if self.editing {
+            "Enter Send   Esc Back to chats"
+        } else if self.status.is_empty() {
             CONTROLS
         } else {
             &self.status
@@ -511,6 +638,7 @@ mod tests {
             media: None,
             service: None,
             unsupported: None,
+            state: MessageState::Sent,
         };
         let area = Rect::new(0, 0, 16, 3);
         let mut buffer = Buffer::empty(area);
@@ -525,5 +653,56 @@ mod tests {
         }
         assert_eq!(buffer[(0, 1)].bg, INCOMING_BACKGROUND);
         assert_eq!(buffer[(area.width - 1, 1)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn failed_send_keeps_the_draft_until_a_confirmed_retry() {
+        let mut chat = Chat {
+            timeline: Some(1),
+            ..Chat::default()
+        };
+        let composer = chat.composers.entry(1).or_default();
+        composer.paste("Keep this draft");
+        composer.sending = Some(Send::Request(10));
+        assert!(chat.send_reply(helper::Reply {
+            id: 10,
+            result: None,
+            error: Some(helper::ReplyError {
+                message: "Session expired".into()
+            }),
+        }));
+        let composer = chat.composers.get_mut(&1).unwrap();
+        assert_eq!(composer.message(), Some("Keep this draft"));
+        composer.sending = Some(Send::Request(11));
+        assert!(chat.send_reply(helper::Reply {
+            id: 11,
+            result: Some(json!({"message_id": -1})),
+            error: None,
+        }));
+        assert!(chat.update(helper::Event::MessageFailed {
+            chat_id: 1,
+            old_id: -1,
+            error: "Connection lost".into(),
+        }));
+        let composer = chat.composers.get_mut(&1).unwrap();
+        assert_eq!(composer.message(), Some("Keep this draft"));
+        composer.sending = Some(Send::Message(-2));
+        assert!(chat.update(helper::Event::MessageSent {
+            chat_id: 1,
+            old_id: -2,
+            message: Message {
+                id: 42,
+                chat_id: 1,
+                sender_id: None,
+                outgoing: true,
+                text: "Keep this draft".into(),
+                media: None,
+                service: None,
+                unsupported: None,
+                state: MessageState::Sent,
+            },
+        }));
+        assert!(!chat.composers.contains_key(&1));
+        assert_eq!(chat.messages[&42].text, "Keep this draft");
     }
 }

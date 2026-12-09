@@ -1,0 +1,163 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    text::Span,
+    widgets::{Block, Paragraph},
+};
+use unicode_segmentation::UnicodeSegmentation;
+
+const SEND_LIMIT: usize = 64 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Send {
+    Request(u64),
+    Message(i64),
+}
+
+#[derive(Default)]
+pub struct Composer {
+    text: String,
+    cursor: usize,
+    pub sending: Option<Send>,
+    pub error: Option<String>,
+}
+
+impl Composer {
+    pub fn edit(&mut self, key: KeyEvent) {
+        if self.sending.is_some() {
+            return;
+        }
+        match key.code {
+            KeyCode::Left => self.cursor = self.previous(),
+            KeyCode::Right => self.cursor = self.next(),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.text.len(),
+            KeyCode::Backspace if self.cursor > 0 => self.remove(self.previous(), self.cursor),
+            KeyCode::Delete if self.cursor < self.text.len() => {
+                self.remove(self.cursor, self.next())
+            }
+            KeyCode::Char(ch)
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                ) && !ch.is_control() =>
+            {
+                self.insert(ch.encode_utf8(&mut [0; 4]));
+            }
+            _ => {}
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if self.sending.is_none() {
+            let single_line: String = text
+                .chars()
+                .filter_map(|ch| match ch {
+                    '\r' => None,
+                    '\n' | '\t' => Some(' '),
+                    ch if ch.is_control() => None,
+                    ch => Some(ch),
+                })
+                .take(SEND_LIMIT + 1)
+                .collect();
+            self.insert(&single_line);
+        }
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        (self.sending.is_none() && !self.text.trim().is_empty()).then_some(self.text.as_str())
+    }
+
+    pub fn fail(&mut self, error: String) {
+        self.sending = None;
+        self.error = Some(error);
+    }
+
+    pub fn draw(&self, frame: &mut Frame<'_>, area: Rect, editing: bool) {
+        let title = if self.sending.is_some() {
+            " Sending… "
+        } else {
+            " Message "
+        };
+        let block = Block::bordered().title(title);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.is_empty() {
+            return;
+        }
+
+        if self.text.is_empty() && !editing {
+            frame.render_widget(Paragraph::new("Press i to write"), inner);
+            return;
+        }
+
+        let mut start = self.cursor;
+        let mut cursor_column = 0;
+        for (index, grapheme) in self.text[..self.cursor].grapheme_indices(true).rev() {
+            let width = Span::raw(grapheme).width();
+            if cursor_column + width >= usize::from(inner.width) {
+                break;
+            }
+            start = index;
+            cursor_column += width;
+        }
+        frame.render_widget(Paragraph::new(&self.text[start..]), inner);
+        if editing && self.sending.is_none() {
+            frame.set_cursor_position((inner.x + cursor_column as u16, inner.y));
+        }
+    }
+
+    fn insert(&mut self, value: &str) {
+        if self.text.len() + value.len() > SEND_LIMIT {
+            self.error = Some("Message is too long".into());
+            return;
+        }
+        self.text.insert_str(self.cursor, value);
+        self.set_cursor(self.cursor + value.len());
+        self.error = None;
+    }
+
+    fn remove(&mut self, start: usize, end: usize) {
+        self.text.replace_range(start..end, "");
+        self.set_cursor(start);
+        self.error = None;
+    }
+
+    fn previous(&self) -> usize {
+        self.text[..self.cursor]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(index, _)| index)
+    }
+
+    fn next(&self) -> usize {
+        self.text[self.cursor..]
+            .graphemes(true)
+            .next()
+            .map_or(self.cursor, |grapheme| self.cursor + grapheme.len())
+    }
+
+    fn set_cursor(&mut self, position: usize) {
+        self.cursor = self
+            .text
+            .grapheme_indices(true)
+            .find(|(index, _)| *index >= position)
+            .map_or(self.text.len(), |(index, _)| index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_preserves_graphemes_and_keeps_pasted_text_on_one_line() {
+        let mut composer = Composer::default();
+        composer.paste("A👩‍💻B\r\nC");
+        composer.edit(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        composer.edit(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        composer.edit(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        composer.edit(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::SHIFT));
+        assert_eq!(composer.message(), Some("A!B C"));
+    }
+}

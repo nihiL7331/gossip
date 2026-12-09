@@ -17,3 +17,4 @@ tempfile = "3"
 textwrap = "0.16"
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "time"] }
 tokio-util = { version = "0.7", features = ["codec"] }
+unicode-segmentation = "1"

@@ -379,6 +379,7 @@ dependencies = [
  "textwrap",
  "tokio",
  "tokio-util",
+ "unicode-segmentation",
 ]
 
 [[package]]

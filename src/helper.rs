@@ -58,6 +58,17 @@ pub struct Message {
     pub media: Option<Media>,
     pub service: Option<String>,
     pub unsupported: Option<String>,
+    #[serde(default)]
+    pub state: MessageState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageState {
+    #[default]
+    Sent,
+    Pending,
+    Failed,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +98,16 @@ pub enum Event {
     },
     Message {
         message: Message,
+    },
+    MessageSent {
+        chat_id: i64,
+        old_id: i64,
+        message: Message,
+    },
+    MessageFailed {
+        chat_id: i64,
+        old_id: i64,
+        error: String,
     },
     MessageDeleted {
         chat_id: i64,

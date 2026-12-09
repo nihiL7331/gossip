@@ -1,4 +1,5 @@
 mod chat;
+mod composer;
 mod helper;
 
 use std::{env, error::Error, io::IsTerminal};
