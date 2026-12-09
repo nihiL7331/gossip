@@ -1,10 +1,4 @@
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    env,
-    error::Error,
-    fs::OpenOptions,
-    path::PathBuf,
-};
+use std::{collections::HashMap, env, error::Error, fs::OpenOptions, path::PathBuf};
 
 use crossterm::{
     event::{
@@ -29,21 +23,22 @@ use crate::{
     helper::{
         self, AccountState, Conversation, ConversationKind, Helper, Message, MessageState, Network,
     },
+    history::{History, LinePosition, Page},
 };
 
-const HISTORY_LIMIT: usize = 60;
 const BROWSE_CONTROLS: &str = "↑/↓ Chats   Enter/→ Write   PgUp/PgDn Scroll   End Latest   q Quit";
 const OUTGOING_BACKGROUND: Color = Color::Rgb(26, 91, 83);
 const INCOMING_BACKGROUND: Color = Color::Rgb(49, 56, 69);
 
 #[derive(Deserialize)]
-struct History {
-    messages: Vec<Message>,
-}
-
-#[derive(Deserialize)]
 struct SendReceipt {
     message_id: i64,
+}
+
+struct HistoryRequest {
+    id: u64,
+    room: i64,
+    page: Page,
 }
 
 #[derive(Default)]
@@ -51,12 +46,9 @@ struct Chat {
     rooms: Vec<Conversation>,
     selected: ListState,
     timeline: Option<i64>,
-    messages: BTreeMap<i64, Message>,
-    deleted_while_loading: HashSet<i64>,
+    history: History,
     users: HashMap<i64, String>,
-    history: Option<(u64, i64)>,
-    history_loaded: bool,
-    lines_from_end: usize,
+    history_request: Option<HistoryRequest>,
     status: String,
     composers: HashMap<i64, Composer>,
     editing: bool,
@@ -174,7 +166,7 @@ async fn run(
                                     })).await?;
                                     composer.sending = Some(Send::Request(id));
                                     composer.error = None;
-                                    chat.lines_from_end = 0;
+                                    chat.jump_to_latest();
                                 }
                             }
                             _ => composer.edit(key),
@@ -188,9 +180,9 @@ async fn run(
                                 if key.kind == KeyEventKind::Press && chat.timeline.is_some() => {
                                 chat.editing = true;
                             }
-                            KeyCode::PageUp => chat.lines_from_end = chat.lines_from_end.saturating_add(12),
-                            KeyCode::PageDown => chat.lines_from_end = chat.lines_from_end.saturating_sub(12),
-                            KeyCode::End => chat.lines_from_end = 0,
+                            KeyCode::PageUp => chat.history.scroll(true, chat.history_request.is_some()),
+                            KeyCode::PageDown => chat.history.scroll(false, chat.history_request.is_some()),
+                            KeyCode::End => chat.jump_to_latest(),
                             _ => continue,
                         }
                     }
@@ -246,12 +238,9 @@ async fn run(
                             }
                         }
                     }
-                    if let Some((id, room)) = chat.history && id == reply.id {
-                        chat.history = None;
-                        if chat.timeline == Some(room) {
-                            chat.finish_history(reply)?;
-                            chat.history_loaded = true;
-                        }
+                    if chat.history_request.as_ref().is_some_and(|request| request.id == reply.id) {
+                        let request = chat.history_request.take().expect("matched history request");
+                        chat.finish_history(request, reply);
                     } else if login || rooms {
                         if let Some(error) = reply.error {
                             chat.status = clean(&error.message, 255, false);
@@ -268,13 +257,12 @@ async fn run(
             chat.set_timeline(selected);
         }
         if let Some(room) = selected
-            && chat.history.is_none()
-            && !chat.history_loaded
+            && chat.history_request.is_none()
+            && let Some(page) = chat.history.queued.take()
         {
-            let id = helper
-                .request("history", json!({"chat_id": room, "limit": HISTORY_LIMIT}))
-                .await?;
-            chat.history = Some((id, room));
+            let id = helper.request("history", page.params(room)).await?;
+            chat.history.start_request();
+            chat.history_request = Some(HistoryRequest { id, room, page });
         }
         terminal.draw(|frame| chat.draw(frame))?;
     }
@@ -300,10 +288,19 @@ impl Chat {
     fn set_timeline(&mut self, room: Option<i64>) {
         self.timeline = room;
         self.editing = false;
-        self.messages.clear();
-        self.deleted_while_loading.clear();
-        self.history_loaded = false;
-        self.lines_from_end = 0;
+        self.history = History::default();
+    }
+
+    fn pending_page(&self) -> Option<Page> {
+        self.history_request
+            .as_ref()
+            .filter(|request| self.timeline == Some(request.room))
+            .map(|request| request.page)
+    }
+
+    fn jump_to_latest(&mut self) {
+        let paging = matches!(self.pending_page(), Some(Page::Before(_) | Page::After(_)));
+        self.history.jump_to_latest(paging);
     }
 
     fn update(&mut self, event: helper::Event) -> bool {
@@ -327,6 +324,7 @@ impl Chat {
             helper::Event::User { user } => {
                 self.users.insert(user.id, clean(&user.name, 255, false));
                 return self
+                    .history
                     .messages
                     .values()
                     .any(|message| message.sender_id == Some(user.id));
@@ -335,8 +333,7 @@ impl Chat {
                 if message.state == MessageState::Sent
                     && Some(message.chat_id) == self.timeline =>
             {
-                self.messages.insert(message.id, message);
-                self.trim_history();
+                return self.history.insert_live(message);
             }
             helper::Event::MessageSent {
                 chat_id,
@@ -354,8 +351,7 @@ impl Chat {
                 if Some(chat_id) != self.timeline {
                     return false;
                 }
-                self.messages.insert(message.id, message);
-                self.trim_history();
+                return self.history.insert_live(message);
             }
             helper::Event::MessageFailed {
                 chat_id,
@@ -374,12 +370,8 @@ impl Chat {
                 chat_id,
                 message_ids,
             } if Some(chat_id) == self.timeline => {
-                for id in message_ids {
-                    self.messages.remove(&id);
-                    if self.history.is_some() {
-                        self.deleted_while_loading.insert(id);
-                    }
-                }
+                let loading = self.pending_page().is_some();
+                self.history.delete(message_ids, loading);
             }
             helper::Event::Error { message } => {
                 self.status = clean(&message, 255, false);
@@ -397,28 +389,19 @@ impl Chat {
         );
     }
 
-    fn finish_history(&mut self, reply: helper::Reply) -> serde_json::Result<()> {
-        if let Some(error) = reply.error {
-            self.status = clean(&error.message, 255, false);
-        } else if let Some(result) = reply.result {
-            let history: History = serde_json::from_value(result)?;
-            for message in history.messages {
-                if message.state == MessageState::Sent
-                    && Some(message.chat_id) == self.timeline
-                    && !self.deleted_while_loading.contains(&message.id)
-                {
-                    self.messages.entry(message.id).or_insert(message);
-                }
-            }
-            self.trim_history();
+    fn finish_history(&mut self, request: HistoryRequest, reply: helper::Reply) {
+        if self.timeline != Some(request.room) || self.history.queued.is_some() {
+            return;
         }
-        self.deleted_while_loading.clear();
-        Ok(())
-    }
-
-    fn trim_history(&mut self) {
-        while self.messages.len() > HISTORY_LIMIT {
-            self.messages.pop_first();
+        if let Some(error) = reply.error {
+            self.history.error = Some(clean(&error.message, 255, false));
+        } else if let Some(page) = reply
+            .result
+            .and_then(|result| serde_json::from_value(result).ok())
+        {
+            self.history.accept_page(request.room, request.page, page);
+        } else {
+            self.history.error = Some("The helper returned an invalid history page".into());
         }
     }
 
@@ -523,34 +506,52 @@ impl Chat {
         let block = Block::bordered().title(title);
         let inner = block.inner(timeline);
         frame.render_widget(block, timeline);
+        let loading = self.history.queued.or(self.pending_page());
         if inner.width > 0 && inner.height > 0 {
             let lines = match room {
-                Some(room) if !self.messages.is_empty() => {
+                Some(room) if !self.history.messages.is_empty() => {
                     let mut lines = Vec::new();
                     let mut previous_side = None;
-                    for message in self.messages.values() {
+                    for message in self.history.messages.values() {
                         let side = message.service.is_none().then_some(message.outgoing);
                         if let Some(outgoing) = side
                             && previous_side == side
                             && (outgoing || room.kind == ConversationKind::Direct)
                         {
-                            lines.push(Line::default());
+                            lines.push((
+                                LinePosition {
+                                    message: message.id,
+                                    row: 0,
+                                },
+                                Line::default(),
+                            ));
                         }
-                        lines.extend(self.message_lines(
-                            message,
-                            usize::from(inner.width),
-                            room.kind,
-                        ));
+                        lines.extend(
+                            self.message_lines(message, usize::from(inner.width), room.kind)
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, line)| {
+                                    (
+                                        LinePosition {
+                                            message: message.id,
+                                            row: index + 1,
+                                        },
+                                        line,
+                                    )
+                                }),
+                        );
                         previous_side = side;
                     }
-                    let height = usize::from(inner.height);
-                    self.lines_from_end =
-                        self.lines_from_end.min(lines.len().saturating_sub(height));
-                    let end = lines.len().saturating_sub(self.lines_from_end);
-                    lines.drain(end.saturating_sub(height)..end).collect()
+                    self.history.visible(lines, usize::from(inner.height))
                 }
-                Some(_) if !self.history_loaded => vec![Line::from("Loading messages…")],
-                Some(_) => vec![Line::from("No recent messages")],
+                Some(_) => {
+                    self.history.visible(Vec::new(), usize::from(inner.height));
+                    vec![Line::from(if loading.is_some() {
+                        "Loading messages…"
+                    } else {
+                        "No recent messages"
+                    })]
+                }
                 None if self.rooms.is_empty() && self.status.is_empty() => {
                     vec![Line::from("No conversations yet")]
                 }
@@ -571,6 +572,12 @@ impl Chat {
             "Enter Send   Esc Back to chats"
         } else if !self.status.is_empty() {
             &self.status
+        } else if let Some(error) = self.history.error.as_deref() {
+            error
+        } else if let Some(page) = loading.filter(|page| *page != Page::Latest) {
+            page.loading_text()
+        } else if self.history.at_start {
+            "Start of available history   PgDn Newer   End Latest"
         } else {
             BROWSE_CONTROLS
         };
@@ -741,6 +748,6 @@ mod tests {
             },
         }));
         assert!(!chat.composers.contains_key(&1));
-        assert_eq!(chat.messages[&42].text, "Keep this draft");
+        assert_eq!(chat.history.messages[&42].text, "Keep this draft");
     }
 }

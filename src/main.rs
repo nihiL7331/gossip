@@ -1,6 +1,7 @@
 mod chat;
 mod composer;
 mod helper;
+mod history;
 
 use std::{env, error::Error, io::IsTerminal};
 

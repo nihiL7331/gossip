@@ -1,0 +1,345 @@
+use std::collections::{BTreeMap, HashSet};
+
+use ratatui::text::Line;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::helper::{Message, MessageState};
+
+const PAGE_SIZE: usize = 24;
+const WINDOW_SIZE: usize = 4 * PAGE_SIZE;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Latest,
+    Before(i64),
+    After(i64),
+}
+
+impl Page {
+    pub fn params(self, chat: i64) -> Value {
+        match self {
+            Self::Latest => json!({"chat_id": chat, "limit": PAGE_SIZE}),
+            Self::Before(id) => json!({"chat_id": chat, "before": id, "limit": PAGE_SIZE}),
+            Self::After(id) => json!({"chat_id": chat, "after": id, "limit": PAGE_SIZE}),
+        }
+    }
+
+    pub fn loading_text(self) -> &'static str {
+        match self {
+            Self::Latest => "Loading messages…",
+            Self::Before(_) => "Loading older messages…",
+            Self::After(_) => "Loading newer messages…",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct HistoryPage {
+    messages: Vec<Message>,
+    has_more: bool,
+    #[serde(default)]
+    backup_more: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LinePosition {
+    pub message: i64,
+    pub row: usize,
+}
+
+#[derive(Default)]
+struct Viewport {
+    anchor: Option<LinePosition>,
+    first_visible: Option<LinePosition>,
+    scroll: isize,
+    at_top: bool,
+    at_bottom: bool,
+    step: isize,
+}
+
+pub struct History {
+    pub messages: BTreeMap<i64, Message>,
+    pub queued: Option<Page>,
+    pub error: Option<String>,
+    pub at_start: bool,
+    has_older: bool,
+    has_newer: bool,
+    viewport: Viewport,
+    deleted: HashSet<i64>,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            messages: BTreeMap::new(),
+            queued: Some(Page::Latest),
+            error: None,
+            at_start: false,
+            has_older: false,
+            has_newer: false,
+            viewport: Viewport::default(),
+            deleted: HashSet::new(),
+        }
+    }
+}
+
+impl History {
+    pub fn scroll(&mut self, older: bool, loading: bool) {
+        let at_edge = if older {
+            self.viewport.at_top
+        } else {
+            self.viewport.at_bottom
+        };
+        if !at_edge {
+            self.at_start = false;
+            self.viewport.scroll = if older {
+                -self.viewport.step
+            } else {
+                self.viewport.step
+            };
+            return;
+        }
+        if loading || self.queued.is_some() {
+            return;
+        }
+        self.queued = if older && self.has_older {
+            self.messages
+                .first_key_value()
+                .map_or(Some(Page::Latest), |(&id, _)| Some(Page::Before(id)))
+        } else if !older && self.has_newer {
+            self.messages
+                .last_key_value()
+                .map(|(&id, _)| Page::After(id))
+        } else {
+            None
+        };
+        if self.queued.is_some() {
+            self.error = None;
+            self.at_start = false;
+            self.viewport.anchor = self.viewport.first_visible;
+        } else if older && self.error.is_none() {
+            self.at_start = true;
+        } else if !older && !self.has_newer {
+            self.at_start = false;
+            self.viewport.anchor = None;
+        }
+    }
+
+    pub fn jump_to_latest(&mut self, paging: bool) {
+        if self.has_newer || paging || (self.messages.is_empty() && self.error.is_some()) {
+            *self = Self::default();
+        } else {
+            self.viewport = Viewport::default();
+            self.at_start = false;
+            self.error = None;
+        }
+    }
+
+    pub fn start_request(&mut self) {
+        self.deleted.clear();
+        self.error = None;
+        self.at_start = false;
+    }
+
+    pub fn accept_page(&mut self, room: i64, page: Page, response: HistoryPage) {
+        let previous_count = self.messages.len();
+        for message in response.messages {
+            let in_range = match page {
+                Page::Latest => true,
+                Page::Before(id) => message.id < id,
+                Page::After(id) => message.id > id,
+            };
+            if in_range
+                && message.chat_id == room
+                && message.state == MessageState::Sent
+                && !self.deleted.contains(&message.id)
+            {
+                self.messages.entry(message.id).or_insert(message);
+            }
+        }
+        let progressed = self.messages.len() > previous_count;
+        match page {
+            Page::Latest => {
+                self.has_older =
+                    response.backup_more || (response.has_more && !self.messages.is_empty());
+            }
+            Page::Before(_) => {
+                self.has_older = response.backup_more || (response.has_more && progressed);
+                self.at_start = !self.has_older && !progressed;
+            }
+            Page::After(_) => self.has_newer = response.has_more && progressed,
+        }
+        self.trim(matches!(page, Page::Before(_)));
+        self.deleted.clear();
+    }
+
+    pub fn insert_live(&mut self, message: Message) -> bool {
+        let first = self.messages.first_key_value().map(|(&id, _)| id);
+        let last = self.messages.last_key_value().map(|(&id, _)| id);
+        if (self.has_older && first.is_some_and(|id| message.id < id))
+            || (self.has_newer && last.is_some_and(|id| message.id > id))
+        {
+            return false;
+        }
+        self.messages.insert(message.id, message);
+        let reading_oldest = self
+            .viewport
+            .anchor
+            .is_some_and(|position| Some(position.message) == first);
+        self.trim(reading_oldest);
+        true
+    }
+
+    pub fn delete(&mut self, ids: Vec<i64>, loading: bool) {
+        for id in ids {
+            self.messages.remove(&id);
+            if loading {
+                self.deleted.insert(id);
+            }
+        }
+    }
+
+    fn trim(&mut self, keep_older: bool) {
+        while self.messages.len() > WINDOW_SIZE {
+            if keep_older {
+                self.messages.pop_last();
+                self.has_newer = true;
+            } else {
+                self.messages.pop_first();
+                self.has_older = true;
+            }
+        }
+    }
+
+    pub fn visible<'a>(
+        &mut self,
+        mut lines: Vec<(LinePosition, Line<'a>)>,
+        height: usize,
+    ) -> Vec<Line<'a>> {
+        let max_start = lines.len().saturating_sub(height);
+        let anchor = self.viewport.anchor.map_or(max_start, |anchor| {
+            let index = lines.partition_point(|(position, _)| *position < anchor);
+            if index > 0
+                && lines[index - 1].0.message == anchor.message
+                && lines
+                    .get(index)
+                    .is_none_or(|(position, _)| position.message != anchor.message)
+            {
+                index - 1
+            } else {
+                index
+            }
+        });
+        let start = anchor
+            .saturating_add_signed(self.viewport.scroll)
+            .min(max_start);
+        let first = lines.get(start).map(|(position, _)| *position);
+        if self.viewport.scroll > 0 && start == max_start && !self.has_newer {
+            self.viewport.anchor = None;
+        } else if self.viewport.scroll != 0 || self.viewport.anchor.is_some() {
+            self.viewport.anchor = first;
+        }
+        self.viewport.first_visible = first;
+        self.viewport.at_top = start == 0;
+        self.viewport.at_bottom = start == max_start;
+        self.viewport.scroll = 0;
+        self.viewport.step = height.saturating_sub(1).max(1) as isize;
+        let end = start.saturating_add(height).min(lines.len());
+        lines.drain(start..end).map(|(_, line)| line).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(ids: std::ops::RangeInclusive<i64>, has_more: bool) -> HistoryPage {
+        HistoryPage {
+            messages: ids
+                .map(|id| Message {
+                    id,
+                    chat_id: 1,
+                    sender_id: None,
+                    outgoing: false,
+                    text: id.to_string(),
+                    media: None,
+                    service: None,
+                    unsupported: None,
+                    state: MessageState::Sent,
+                })
+                .collect(),
+            has_more,
+            backup_more: false,
+        }
+    }
+
+    fn first_visible(history: &mut History, height: usize) -> Option<i64> {
+        let rows = history
+            .messages
+            .keys()
+            .map(|&id| {
+                (
+                    LinePosition {
+                        message: id,
+                        row: 1,
+                    },
+                    Line::from(id.to_string()),
+                )
+            })
+            .collect();
+        history.visible(rows, height);
+        history
+            .viewport
+            .first_visible
+            .map(|position| position.message)
+    }
+
+    #[test]
+    fn older_pages_preserve_the_viewport_and_do_not_restore_deleted_messages() {
+        let mut history = History {
+            queued: None,
+            ..History::default()
+        };
+        history.accept_page(1, Page::Latest, page(5..=8, true));
+        assert_eq!(first_visible(&mut history, 3), Some(6));
+        history.scroll(true, false);
+        assert_eq!(first_visible(&mut history, 3), Some(5));
+        history.scroll(true, false);
+        assert!(history.queued.take() == Some(Page::Before(5)));
+        history.start_request();
+        history.delete(vec![3], true);
+        history.accept_page(1, Page::Before(5), page(1..=4, false));
+        assert!(!history.messages.contains_key(&3));
+        assert_eq!(first_visible(&mut history, 3), Some(5));
+        history.scroll(true, false);
+        assert_eq!(first_visible(&mut history, 3), Some(2));
+    }
+
+    #[test]
+    fn pages_in_both_directions_keep_history_bounded() {
+        let mut history = History {
+            queued: None,
+            ..History::default()
+        };
+        let newest = WINDOW_SIZE as i64;
+        history.accept_page(1, Page::Latest, page(1..=newest, true));
+        history.accept_page(1, Page::Before(1), page(-2..=0, false));
+        assert_eq!(history.messages.len(), WINDOW_SIZE);
+        assert_eq!(
+            history.messages.last_key_value().map(|(&id, _)| id),
+            Some(newest - 3)
+        );
+        first_visible(&mut history, 3);
+        history.scroll(false, false);
+        assert!(history.queued.take() == Some(Page::After(newest - 3)));
+        history.accept_page(1, Page::After(newest - 3), page(newest - 2..=newest, false));
+        assert_eq!(history.messages.len(), WINDOW_SIZE);
+        assert_eq!(
+            history.messages.first_key_value().map(|(&id, _)| id),
+            Some(1)
+        );
+        assert!(!history.has_newer);
+        assert!(history.has_older);
+    }
+}
