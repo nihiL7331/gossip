@@ -1,4 +1,4 @@
-use std::{collections::HashMap, env, error::Error, fs::OpenOptions, path::PathBuf};
+use std::{collections::HashMap, env, error::Error, fs::OpenOptions, future, path::PathBuf};
 
 use crossterm::{
     event::{
@@ -24,6 +24,7 @@ use crate::{
         self, AccountState, Conversation, ConversationKind, Helper, Message, MessageState, Network,
     },
     history::{History, LinePosition, Page},
+    photos::{self, Photos},
 };
 
 const BROWSE_CONTROLS: &str = "↑/↓ Chats   Enter/→ Write   PgUp/PgDn Scroll   End Latest   q Quit";
@@ -39,6 +40,15 @@ struct HistoryRequest {
     id: u64,
     room: i64,
     page: Page,
+}
+
+enum TimelineRow {
+    Text(Line<'static>),
+    Photo {
+        id: i32,
+        offset: u16,
+        outgoing: bool,
+    },
 }
 
 #[derive(Default)]
@@ -113,8 +123,9 @@ pub fn start(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
     }
 
     let result = ratatui::run(|terminal| {
+        let photos = Photos::new(data);
         execute!(std::io::stdout(), EnableBracketedPaste)?;
-        let result = runtime.block_on(run(terminal, &mut helper, login));
+        let result = runtime.block_on(run(terminal, &mut helper, login, photos));
         let restore = execute!(std::io::stdout(), DisableBracketedPaste);
         result.and(restore.map_err(Into::into))
     });
@@ -126,6 +137,7 @@ async fn run(
     terminal: &mut DefaultTerminal,
     helper: &mut Helper,
     login: Vec<(Network, String)>,
+    mut photos: Photos,
 ) -> Result<(), Box<dyn Error>> {
     let mut keys = EventStream::new();
     let mut chat = Chat {
@@ -146,10 +158,19 @@ async fn run(
             .await?;
         login_requests.push(id);
     }
-    terminal.draw(|frame| chat.draw(frame))?;
+    terminal.draw(|frame| chat.draw(frame, &mut photos))?;
 
     loop {
+        let deadline = photos.deadline();
         tokio::select! {
+            () = photos.decoded() => {},
+            () = async {
+                if let Some(deadline) = deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    future::pending::<()>().await;
+                }
+            } => photos.fail_download(),
             event = keys.next() => match event.transpose()? {
                 Some(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -199,6 +220,11 @@ async fn run(
                 None => return Ok(()),
             },
             frame = helper.receive() => match frame? {
+                helper::Frame::Event(helper::Event::File { file }) => {
+                    if !photos.handle_file(file) {
+                        continue;
+                    }
+                }
                 helper::Frame::Event(helper::Event::Account { network, state, error }) => {
                     let index = match network {
                         Network::Messenger => 0,
@@ -247,7 +273,7 @@ async fn run(
                         if let Some(error) = reply.error {
                             chat.status = clean(&error.message, 255, false);
                         }
-                    } else if !chat.send_reply(reply) {
+                    } else if !photos.handle_reply(&reply) && !chat.send_reply(reply) {
                         continue;
                     }
                 }
@@ -266,7 +292,8 @@ async fn run(
             chat.history.start_request();
             chat.history_request = Some(HistoryRequest { id, room, page });
         }
-        terminal.draw(|frame| chat.draw(frame))?;
+        terminal.draw(|frame| chat.draw(frame, &mut photos))?;
+        photos.request_visible(helper).await?;
     }
 }
 
@@ -433,6 +460,7 @@ impl Chat {
         message: &Message,
         width: usize,
         conversation_kind: ConversationKind,
+        inline_photo: bool,
     ) -> Vec<Line<'static>> {
         if let Some(service) = &message.service {
             return wrap_lines(&clean(service, 4000, true), width);
@@ -446,6 +474,7 @@ impl Chat {
                 message
                     .media
                     .as_ref()
+                    .filter(|_| !inline_photo)
                     .map(|media| format!("[{}]", clean(&media.kind, 80, false)))
             });
         let body = match attachment {
@@ -453,7 +482,11 @@ impl Chat {
             Some(label) => format!("{label} {text}"),
             None => text,
         };
-        let bubble = message_bubble(&body, width, message.outgoing);
+        let bubble = if inline_photo && body.is_empty() {
+            Vec::new()
+        } else {
+            message_bubble(&body, width, message.outgoing)
+        };
         if message.outgoing || conversation_kind == ConversationKind::Direct {
             return bubble;
         }
@@ -466,7 +499,8 @@ impl Chat {
         std::iter::once(author).chain(bubble).collect()
     }
 
-    fn draw(&mut self, frame: &mut Frame<'_>) {
+    fn draw(&mut self, frame: &mut Frame<'_>, photos: &mut Photos) {
+        photos.begin_frame();
         let [content, footer] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
         let conversation = if self.editing {
@@ -510,7 +544,7 @@ impl Chat {
         frame.render_widget(block, timeline);
         let loading = self.history.queued.or(self.pending_page());
         if inner.width > 0 && inner.height > 0 {
-            let lines = match room {
+            let rows = match room {
                 Some(room) if !self.history.messages.is_empty() => {
                     let mut lines = Vec::new();
                     let mut previous_side = None;
@@ -525,41 +559,84 @@ impl Chat {
                                     message: message.id,
                                     row: 0,
                                 },
-                                Line::default(),
+                                TimelineRow::Text(Line::default()),
                             ));
                         }
-                        lines.extend(
-                            self.message_lines(message, usize::from(inner.width), room.kind)
-                                .into_iter()
-                                .enumerate()
-                                .map(|(index, line)| {
-                                    (
-                                        LinePosition {
-                                            message: message.id,
-                                            row: index + 1,
-                                        },
-                                        line,
-                                    )
-                                }),
+                        let photo = message
+                            .media
+                            .as_ref()
+                            .and_then(|media| photos.file_id(media));
+                        let text = self.message_lines(
+                            message,
+                            usize::from(inner.width),
+                            room.kind,
+                            photo.is_some(),
                         );
+                        let text_rows = text.len();
+                        lines.extend(text.into_iter().enumerate().map(|(index, line)| {
+                            (
+                                LinePosition {
+                                    message: message.id,
+                                    row: index + 1,
+                                },
+                                TimelineRow::Text(line),
+                            )
+                        }));
+                        if let Some(id) = photo {
+                            lines.extend((0..photos::ROWS).map(|offset| {
+                                (
+                                    LinePosition {
+                                        message: message.id,
+                                        row: text_rows + usize::from(offset) + 1,
+                                    },
+                                    TimelineRow::Photo {
+                                        id,
+                                        offset,
+                                        outgoing: message.outgoing,
+                                    },
+                                )
+                            }));
+                        }
                         previous_side = side;
                     }
                     self.history.visible(lines, usize::from(inner.height))
                 }
                 Some(_) => {
-                    self.history.visible(Vec::new(), usize::from(inner.height));
-                    vec![Line::from(if loading.is_some() {
+                    self.history
+                        .visible::<TimelineRow>(Vec::new(), usize::from(inner.height));
+                    vec![TimelineRow::Text(Line::from(if loading.is_some() {
                         "Loading messages…"
                     } else {
                         "No recent messages"
-                    })]
+                    }))]
                 }
                 None if self.rooms.is_empty() && self.status.is_empty() => {
-                    vec![Line::from("No conversations yet")]
+                    vec![TimelineRow::Text(Line::from("No conversations yet"))]
                 }
                 None => Vec::new(),
             };
+            let mut previews = Vec::new();
+            let lines: Vec<_> = rows
+                .into_iter()
+                .enumerate()
+                .map(|(row, item)| match item {
+                    TimelineRow::Text(line) => line,
+                    TimelineRow::Photo {
+                        id,
+                        offset,
+                        outgoing,
+                    } => {
+                        if row == 0 || offset == 0 {
+                            previews.push((id, row as u16, offset, outgoing));
+                        }
+                        Line::default()
+                    }
+                })
+                .collect();
             frame.render_widget(Paragraph::new(lines), inner);
+            for (id, row, offset, outgoing) in previews {
+                photos.draw(frame, inner, id, row, offset, outgoing);
+            }
         }
         let composer = room.and_then(|room| self.composers.get(&room.id));
         if composer_height > 0 {
@@ -682,7 +759,7 @@ mod tests {
         let area = Rect::new(0, 0, 16, 3);
         let mut buffer = Buffer::empty(area);
         let width = usize::from(area.width);
-        Paragraph::new(chat.message_lines(&message, width, ConversationKind::Other))
+        Paragraph::new(chat.message_lines(&message, width, ConversationKind::Other, false))
             .render(area, &mut buffer);
 
         assert_eq!(buffer[(0, 0)].symbol(), "A");
@@ -695,7 +772,7 @@ mod tests {
         assert_eq!(buffer[(area.width - 1, 1)].bg, Color::Reset);
 
         buffer.reset();
-        Paragraph::new(chat.message_lines(&message, width, ConversationKind::Direct))
+        Paragraph::new(chat.message_lines(&message, width, ConversationKind::Direct, false))
             .render(area, &mut buffer);
         assert_eq!(buffer[(0, 0)].bg, INCOMING_BACKGROUND);
         assert_eq!(buffer[(1, 0)].symbol(), "o");

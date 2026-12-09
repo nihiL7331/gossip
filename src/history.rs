@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
 
-use ratatui::text::Line;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -213,11 +212,7 @@ impl History {
         }
     }
 
-    pub fn visible<'a>(
-        &mut self,
-        mut lines: Vec<(LinePosition, Line<'a>)>,
-        height: usize,
-    ) -> Vec<Line<'a>> {
+    pub fn visible<Row>(&mut self, mut lines: Vec<(LinePosition, Row)>, height: usize) -> Vec<Row> {
         let max_start = lines.len().saturating_sub(height);
         let target = if self.viewport.scroll == 0 {
             self.viewport.anchor
@@ -259,6 +254,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::text::Line;
 
     fn page(ids: std::ops::RangeInclusive<i64>, has_more: bool) -> HistoryPage {
         HistoryPage {

@@ -2,6 +2,7 @@ mod chat;
 mod composer;
 mod helper;
 mod history;
+mod photos;
 
 use std::{env, error::Error, io::IsTerminal};
 

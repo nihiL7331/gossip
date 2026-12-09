@@ -83,6 +83,26 @@ pub enum MessageState {
 #[derive(Deserialize)]
 pub struct Media {
     pub kind: String,
+    #[serde(default)]
+    pub file_id: i32,
+    pub thumbnail: Option<Thumbnail>,
+    #[serde(default)]
+    pub view_once: bool,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Deserialize)]
+pub struct Thumbnail {
+    pub file_id: i32,
+}
+
+#[derive(Deserialize)]
+pub struct DownloadedFile {
+    pub id: i32,
+    pub done: bool,
+    pub path: Option<std::path::PathBuf>,
+    pub error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -121,6 +141,9 @@ pub enum Event {
     MessageDeleted {
         chat_id: i64,
         message_ids: Vec<i64>,
+    },
+    File {
+        file: DownloadedFile,
     },
     Error {
         message: String,
