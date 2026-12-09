@@ -11,8 +11,8 @@ use futures_util::StreamExt;
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout},
-    style::{Modifier, Style},
-    text::Line,
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
     widgets::{Block, List, ListState, Paragraph},
 };
 use serde::Deserialize;
@@ -22,6 +22,7 @@ use crate::helper::{self, AccountState, Conversation, Helper, Message, Network};
 
 const HISTORY_LIMIT: usize = 60;
 const CONTROLS: &str = "↑/↓ Chats   PgUp/PgDn Scroll   End Latest   q Quit";
+const OUTGOING_BACKGROUND: Color = Color::Rgb(26, 91, 83);
 
 #[derive(Deserialize)]
 struct History {
@@ -324,29 +325,35 @@ impl Chat {
         }
     }
 
-    fn message_line(&self, message: &Message) -> String {
+    fn message_lines(&self, message: &Message, width: usize) -> Vec<Line<'static>> {
         if let Some(service) = &message.service {
-            return clean(service, 4000, true);
+            return wrap_lines(&clean(service, 4000, true), width);
         }
-        let sender = if message.outgoing {
-            "You"
-        } else {
-            message
+        let text = clean(&message.text, 4000, true);
+        let attachment = message
+            .unsupported
+            .as_ref()
+            .map(|label| clean(label, 80, false))
+            .or_else(|| {
+                message
+                    .media
+                    .as_ref()
+                    .map(|media| format!("[{}]", clean(&media.kind, 80, false)))
+            });
+        let body = match attachment {
+            Some(label) if text.is_empty() => label,
+            Some(label) => format!("{label} {text}"),
+            None => text,
+        };
+        if !message.outgoing {
+            let sender = message
                 .sender_id
                 .and_then(|id| self.users.get(&id))
-                .map_or("Unknown", String::as_str)
-        };
-        let body = clean(&message.text, 4000, true);
-        let attachment = message.unsupported.clone().or_else(|| {
-            message
-                .media
-                .as_ref()
-                .map(|media| format!("[{}]", media.kind))
-        });
-        match attachment {
-            Some(label) => format!("{sender}  {} {body}", clean(&label, 80, false)),
-            None => format!("{sender}  {body}"),
+                .map_or("Unknown", String::as_str);
+            return wrap_lines(&format!("{sender}  {body}"), width);
         }
+
+        outgoing_bubble(&body, width)
     }
 
     fn draw(&mut self, frame: &mut Frame<'_>) {
@@ -380,13 +387,14 @@ impl Chat {
             let lines = match room {
                 Some(_) if !self.messages.is_empty() => {
                     let mut lines = Vec::new();
+                    let mut previous_outgoing = false;
                     for message in self.messages.values() {
-                        let text = self.message_line(message);
-                        lines.extend(
-                            textwrap::wrap(&text, usize::from(inner.width))
-                                .into_iter()
-                                .map(|line| Line::from(line.into_owned())),
-                        );
+                        let outgoing = message.outgoing && message.service.is_none();
+                        if previous_outgoing && outgoing {
+                            lines.push(Line::default());
+                        }
+                        lines.extend(self.message_lines(message, usize::from(inner.width)));
+                        previous_outgoing = outgoing;
                     }
                     let height = usize::from(inner.height);
                     self.lines_from_end =
@@ -410,6 +418,36 @@ impl Chat {
     }
 }
 
+fn wrap_lines(text: &str, width: usize) -> Vec<Line<'static>> {
+    textwrap::wrap(text, width)
+        .into_iter()
+        .map(|line| Line::from(line.into_owned()))
+        .collect()
+}
+
+fn outgoing_bubble(text: &str, width: usize) -> Vec<Line<'static>> {
+    let padding = usize::from(width >= 5);
+    let text_width = (width * 3 / 4).saturating_sub(2 * padding).max(1);
+    let rows: Vec<_> = textwrap::wrap(text, text_width)
+        .into_iter()
+        .map(|row| Span::raw(row.into_owned()))
+        .collect();
+    let widest = rows.iter().map(Span::width).max().unwrap_or_default();
+    let style = Style::new().fg(Color::White).bg(OUTGOING_BACKGROUND);
+    rows.into_iter()
+        .map(|row| {
+            let left = " ".repeat(padding);
+            let right = " ".repeat(widest - row.width() + padding);
+            Line::from(vec![
+                Span::styled(left, style),
+                row.style(style),
+                Span::styled(right, style),
+            ])
+            .right_aligned()
+        })
+        .collect()
+}
+
 fn clean(value: &str, limit: usize, multiline: bool) -> String {
     value
         .chars()
@@ -421,4 +459,31 @@ fn clean(value: &str, limit: usize, multiline: bool) -> String {
         })
         .take(limit)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
+
+    use super::*;
+
+    #[test]
+    fn outgoing_bubble_has_a_right_aligned_background_across_wrapped_lines() {
+        let area = Rect::new(0, 0, 16, 3);
+        let mut buffer = Buffer::empty(area);
+        let mut lines = wrap_lines("Incoming", usize::from(area.width));
+        lines.extend(outgoing_bubble(
+            "one two three four",
+            usize::from(area.width),
+        ));
+        Paragraph::new(lines).render(area, &mut buffer);
+
+        assert_eq!(buffer[(0, 0)].symbol(), "I");
+        assert_eq!(buffer[(0, 0)].bg, Color::Reset);
+        for column in 0..area.width {
+            assert_eq!(buffer[(column, 1)].bg, buffer[(column, 2)].bg);
+        }
+        assert_eq!(buffer[(0, 1)].bg, Color::Reset);
+        assert_eq!(buffer[(area.width - 1, 1)].bg, OUTGOING_BACKGROUND);
+    }
 }
