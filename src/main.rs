@@ -1,3 +1,6 @@
+mod chat;
+mod matrix;
+
 use std::{env, error::Error, io::IsTerminal};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -9,15 +12,11 @@ use ratatui::{
 };
 use ratatui_image::{StatefulImage, picker::Picker};
 
-const USAGE: &str =
-    "Usage: gossip [IMAGE]\n\nOpen the terminal UI and optionally preview a PNG, JPEG, or WebP.";
+const USAGE: &str = "Usage: gossip [IMAGE]\n       gossip chat HOMESERVER USERNAME\n\nPreview a local image or read Matrix chats.";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     let path = args.next();
-    if args.next().is_some() {
-        return Err(USAGE.into());
-    }
     if matches!(
         path.as_deref().and_then(|value| value.to_str()),
         Some("-h" | "--help")
@@ -27,6 +26,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err("Gossip requires an interactive terminal".into());
+    }
+    if path.as_deref().is_some_and(|arg| arg == "chat") {
+        let (Some(homeserver), Some(username), None) = (args.next(), args.next(), args.next())
+        else {
+            return Err(USAGE.into());
+        };
+        let homeserver = homeserver
+            .into_string()
+            .map_err(|_| "Invalid homeserver URL")?;
+        let username = username.into_string().map_err(|_| "Invalid username")?;
+        return chat::start(homeserver, username);
+    }
+    if args.next().is_some() {
+        return Err(USAGE.into());
     }
 
     let image = path
