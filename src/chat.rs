@@ -1,8 +1,13 @@
-use std::{error::Error, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    env,
+    error::Error,
+    fs::OpenOptions,
+    path::PathBuf,
+};
 
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
-use matrix_sdk::{Client, ruma::OwnedRoomId};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout},
@@ -10,72 +15,120 @@ use ratatui::{
     text::Line,
     widgets::{Block, List, ListState, Paragraph},
 };
-use tokio::sync::mpsc;
+use serde::Deserialize;
+use serde_json::json;
 
-use crate::matrix::{self, Message, SyncUpdate};
+use crate::helper::{self, AccountState, Conversation, Helper, Message, Network};
 
 const HISTORY_LIMIT: usize = 60;
+const CONTROLS: &str = "↑/↓ Chats   PgUp/PgDn Scroll   End Latest   q Quit";
 
-struct Room {
-    id: OwnedRoomId,
-    name: String,
+#[derive(Deserialize)]
+struct History {
     messages: Vec<Message>,
 }
 
+#[derive(Default)]
 struct Chat {
-    rooms: Vec<Room>,
+    rooms: Vec<Conversation>,
     selected: ListState,
+    timeline: Option<i64>,
+    messages: BTreeMap<i64, Message>,
+    deleted_while_loading: HashSet<i64>,
+    users: HashMap<i64, String>,
+    history: Option<(u64, i64)>,
+    history_loaded: bool,
     lines_from_end: usize,
     status: String,
 }
 
-pub fn start(homeserver: String, username: String) -> Result<(), Box<dyn Error>> {
+pub fn start(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
+    let fake = mode == Some("--fake");
+    let network = match mode {
+        Some("messenger") => Some(Network::Messenger),
+        Some("instagram") => Some(Network::Instagram),
+        Some("--fake") | None => None,
+        Some(_) => return Err(crate::USAGE.into()),
+    };
+    let demo = fake.then(tempfile::tempdir).transpose()?;
+    let data = match &demo {
+        Some(dir) => dir.path().to_owned(),
+        None => {
+            let root = env::var_os("XDG_DATA_HOME")
+                .filter(|root| !root.is_empty())
+                .map(PathBuf::from)
+                .filter(|root| root.is_absolute())
+                .or_else(|| {
+                    env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+                })
+                .ok_or("Set XDG_DATA_HOME or HOME to a data directory")?;
+            std::fs::create_dir_all(root.join("gossip"))?;
+            root.join("gossip/helper")
+        }
+    };
+    let _session_lock = if fake {
+        None
+    } else {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(data.with_file_name("session.lock"))?;
+        lock.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => std::io::Error::other("Gossip is already running"),
+            std::fs::TryLockError::Error(error) => error,
+        })?;
+        Some(lock)
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let client = runtime.block_on(async {
-        let client = Client::builder().homeserver_url(homeserver).build().await?;
-        let url = client.homeserver();
-        if url.scheme() != "https"
-            && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
-        {
-            return Err::<_, Box<dyn Error>>("Use an HTTPS homeserver URL".into());
-        }
-        let password = rpassword::prompt_password("Matrix password: ")?;
-        client
-            .matrix_auth()
-            .login_username(&username, &password)
-            .initial_device_display_name("Gossip")
-            .send()
-            .await?;
-        Ok(client)
-    })?;
-    let result = ratatui::run(|terminal| runtime.block_on(run(terminal, client.clone())));
-    runtime.block_on(async {
-        let _ = tokio::time::timeout(Duration::from_secs(2), client.matrix_auth().logout()).await;
-    });
+    let mut helper = runtime.block_on(Helper::start(&data, fake))?;
+
+    let mut login = Vec::new();
+    if let Some(network) = network {
+        let prompt = format!("{} browser cookies (hidden): ", network.name());
+        login.push((network, rpassword::prompt_password(prompt)?));
+    } else if fake {
+        login.extend([
+            (Network::Messenger, "c_user=1; xs=2; datr=3".into()),
+            (
+                Network::Instagram,
+                "sessionid=1; ds_user_id=2; csrftoken=3".into(),
+            ),
+        ]);
+    }
+
+    let result = ratatui::run(|terminal| runtime.block_on(run(terminal, &mut helper, login)));
+    runtime.block_on(helper.shutdown());
     result
 }
 
-async fn run(terminal: &mut DefaultTerminal, client: Client) -> Result<(), Box<dyn Error>> {
-    let (sender, mut updates) = mpsc::channel(1);
-    let worker = tokio::spawn(matrix::sync(client, sender));
-    let result = event_loop(terminal, &mut updates).await;
-    worker.abort();
-    result
-}
-
-async fn event_loop(
+async fn run(
     terminal: &mut DefaultTerminal,
-    updates: &mut mpsc::Receiver<Result<SyncUpdate, String>>,
+    helper: &mut Helper,
+    login: Vec<(Network, String)>,
 ) -> Result<(), Box<dyn Error>> {
     let mut keys = EventStream::new();
     let mut chat = Chat {
-        rooms: Vec::new(),
-        selected: ListState::default(),
-        lines_from_end: 0,
-        status: "Syncing…".into(),
+        status: "Connecting…".into(),
+        ..Chat::default()
     };
+    let mut login_requests = Vec::new();
+    let mut accounts = [AccountState::Connecting; 2];
+    let mut room_requests = [None; 2];
+    for (network, cookies) in login {
+        let id = helper
+            .request(
+                "login_cookies",
+                json!({
+                    "network": network.name(), "cookies": cookies,
+                }),
+            )
+            .await?;
+        login_requests.push(id);
+    }
     terminal.draw(|frame| chat.draw(frame))?;
 
     loop {
@@ -95,82 +148,205 @@ async fn event_loop(
                 Some(_) => continue,
                 None => return Ok(()),
             },
-            update = updates.recv() => match update {
-                Some(Ok(update)) => {
-                    if update.joined.is_empty() && update.left.is_empty() && chat.status.is_empty() {
+            frame = helper.receive() => match frame? {
+                helper::Frame::Event(helper::Event::Account { network, state, error }) => {
+                    let index = match network {
+                        Network::Messenger => 0,
+                        Network::Instagram => 1,
+                        Network::Other => continue,
+                    };
+                    let was_ready = matches!(accounts[index], AccountState::Ready);
+                    accounts[index] = state;
+                    match state {
+                        AccountState::Ready if !was_ready => {
+                            room_requests[index] = Some(helper.request("load_chats", json!({
+                                "network": network.name(), "limit": 50,
+                            })).await?);
+                            chat.status.clear();
+                        }
+                        AccountState::Error => {
+                            chat.status = clean(error.as_deref().unwrap_or("Connection failed"), 255, false);
+                        }
+                        AccountState::LoggedOut if login_requests.is_empty() &&
+                            accounts.iter().all(|state| matches!(state, AccountState::LoggedOut)) => {
+                            chat.status = "Sign in with gossip chat messenger or gossip chat instagram".into();
+                        }
+                        _ => {}
+                    }
+                }
+                helper::Frame::Event(event) => {
+                    if !chat.update(event) {
                         continue;
                     }
-                    chat.status.clear();
-                    chat.apply(update);
                 }
-                Some(Err(error)) => chat.status = format!("Sync failed. Retrying… {error}"),
-                None => return Err("Matrix sync stopped".into()),
+                helper::Frame::Reply(reply) => {
+                    let login = login_requests.contains(&reply.id);
+                    login_requests.retain(|id| *id != reply.id);
+                    let rooms = room_requests.contains(&Some(reply.id));
+                    if rooms {
+                        for request in &mut room_requests {
+                            if *request == Some(reply.id) {
+                                *request = None;
+                            }
+                        }
+                    }
+                    if let Some((id, room)) = chat.history && id == reply.id {
+                        chat.history = None;
+                        if chat.timeline == Some(room) {
+                            chat.finish_history(reply)?;
+                            chat.history_loaded = true;
+                        }
+                    } else if login || rooms {
+                        if let Some(error) = reply.error {
+                            chat.status = clean(&error.message, 255, false);
+                        }
+                    } else {
+                        continue;
+                    }
+                }
             },
+        }
+
+        let selected = chat.selected_room();
+        if selected != chat.timeline {
+            chat.timeline = selected;
+            chat.messages.clear();
+            chat.deleted_while_loading.clear();
+            chat.lines_from_end = 0;
+            chat.history_loaded = false;
+        }
+        if let Some(room) = selected
+            && chat.history.is_none()
+            && !chat.history_loaded
+        {
+            let id = helper
+                .request("history", json!({"chat_id": room, "limit": HISTORY_LIMIT}))
+                .await?;
+            chat.history = Some((id, room));
         }
         terminal.draw(|frame| chat.draw(frame))?;
     }
 }
 
 impl Chat {
+    fn selected_room(&self) -> Option<i64> {
+        self.selected
+            .selected()
+            .and_then(|index| self.rooms.get(index))
+            .map(|room| room.id)
+    }
+
     fn select_room(&mut self, step: isize) {
         if let Some(selected) = self.selected.selected() {
             let next = selected
                 .saturating_add_signed(step)
                 .min(self.rooms.len().saturating_sub(1));
             self.selected.select(Some(next));
-            self.lines_from_end = 0;
         }
     }
 
-    fn apply(&mut self, update: SyncUpdate) {
-        let selected = self
-            .selected
-            .selected()
-            .map(|index| self.rooms[index].id.clone());
-        self.rooms.retain(|room| !update.left.contains(&room.id));
-        for change in update.joined {
-            let index = match self.rooms.iter().position(|room| room.id == change.id) {
-                Some(index) => index,
-                None => {
-                    self.rooms.push(Room {
-                        id: change.id,
-                        name: String::new(),
-                        messages: Vec::new(),
-                    });
-                    self.rooms.len() - 1
+    fn update(&mut self, event: helper::Event) -> bool {
+        match event {
+            helper::Event::Chat { mut chat } if chat.network != Network::Other => {
+                let selected = self.selected_room();
+                chat.title = clean(&chat.title, 255, false);
+                if let Some(room) = self.rooms.iter_mut().find(|room| room.id == chat.id) {
+                    *room = chat;
+                } else {
+                    self.rooms.push(chat);
                 }
-            };
-            let room = &mut self.rooms[index];
-            room.name = change.name;
-            if change.reset {
-                room.messages.clear();
-                if selected.as_ref() == Some(&room.id) {
-                    self.lines_from_end = 0;
-                }
+                self.reselect(selected);
             }
-            for message in change.messages {
-                if !room
+            helper::Event::ChatRemoved { chat_id } => {
+                let selected = self.selected_room();
+                self.rooms.retain(|room| room.id != chat_id);
+                self.reselect(selected);
+            }
+            helper::Event::User { user } => {
+                self.users.insert(user.id, clean(&user.name, 255, false));
+                return self
                     .messages
-                    .iter()
-                    .any(|existing| existing.id == message.id)
-                {
-                    room.messages.push(message);
+                    .values()
+                    .any(|message| message.sender_id == Some(user.id));
+            }
+            helper::Event::Message { message } if Some(message.chat_id) == self.timeline => {
+                self.messages.insert(message.id, message);
+                self.trim_history();
+            }
+            helper::Event::MessageDeleted {
+                chat_id,
+                message_ids,
+            } if Some(chat_id) == self.timeline => {
+                for id in message_ids {
+                    self.messages.remove(&id);
+                    if self.history.is_some() {
+                        self.deleted_while_loading.insert(id);
+                    }
                 }
             }
-            room.messages
-                .retain(|message| !change.redacted.contains(&message.id));
-            let overflow = room.messages.len().saturating_sub(HISTORY_LIMIT);
-            room.messages.drain(..overflow);
+            helper::Event::Error { message } => {
+                self.status = clean(&message, 255, false);
+            }
+            _ => return false,
         }
-        self.rooms
-            .sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-        let index = selected
-            .and_then(|id| self.rooms.iter().position(|room| room.id == id))
-            .or_else(|| {
-                self.lines_from_end = 0;
-                (!self.rooms.is_empty()).then_some(0)
-            });
-        self.selected.select(index);
+        true
+    }
+
+    fn reselect(&mut self, selected: Option<i64>) {
+        self.selected.select(
+            selected
+                .and_then(|id| self.rooms.iter().position(|room| room.id == id))
+                .or_else(|| (!self.rooms.is_empty()).then_some(0)),
+        );
+    }
+
+    fn finish_history(&mut self, reply: helper::Reply) -> serde_json::Result<()> {
+        if let Some(error) = reply.error {
+            self.status = clean(&error.message, 255, false);
+        } else if let Some(result) = reply.result {
+            let history: History = serde_json::from_value(result)?;
+            for message in history.messages {
+                if Some(message.chat_id) == self.timeline
+                    && !self.deleted_while_loading.contains(&message.id)
+                {
+                    self.messages.entry(message.id).or_insert(message);
+                }
+            }
+            self.trim_history();
+        }
+        self.deleted_while_loading.clear();
+        Ok(())
+    }
+
+    fn trim_history(&mut self) {
+        while self.messages.len() > HISTORY_LIMIT {
+            self.messages.pop_first();
+        }
+    }
+
+    fn message_line(&self, message: &Message) -> String {
+        if let Some(service) = &message.service {
+            return clean(service, 4000, true);
+        }
+        let sender = if message.outgoing {
+            "You"
+        } else {
+            message
+                .sender_id
+                .and_then(|id| self.users.get(&id))
+                .map_or("Unknown", String::as_str)
+        };
+        let body = clean(&message.text, 4000, true);
+        let attachment = message.unsupported.clone().or_else(|| {
+            message
+                .media
+                .as_ref()
+                .map(|media| format!("[{}]", media.kind))
+        });
+        match attachment {
+            Some(label) => format!("{sender}  {} {body}", clean(&label, 80, false)),
+            None => format!("{sender}  {body}"),
+        }
     }
 
     fn draw(&mut self, frame: &mut Frame<'_>) {
@@ -179,26 +355,33 @@ impl Chat {
         let [rooms, timeline] =
             Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)])
                 .areas(content);
-        let list = List::new(self.rooms.iter().map(|room| room.name.as_str()))
-            .block(Block::bordered().title(" Rooms "))
-            .highlight_symbol("› ")
-            .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        let list = List::new(self.rooms.iter().map(|room| {
+            let network = match room.network {
+                Network::Messenger => "FB",
+                Network::Instagram => "IG",
+                Network::Other => "",
+            };
+            format!("[{network}] {}", room.title)
+        }))
+        .block(Block::bordered().title(" Chats "))
+        .highlight_symbol("› ")
+        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
         frame.render_stateful_widget(list, rooms, &mut self.selected);
 
         let room = self
             .selected
             .selected()
             .and_then(|index| self.rooms.get(index));
-        let title = room.map_or(" Messages ", |room| room.name.as_str());
+        let title = room.map_or(" Messages ", |room| room.title.as_str());
         let block = Block::bordered().title(title);
         let inner = block.inner(timeline);
         frame.render_widget(block, timeline);
         if inner.width > 0 && inner.height > 0 {
             let lines = match room {
-                Some(room) if !room.messages.is_empty() => {
+                Some(_) if !self.messages.is_empty() => {
                     let mut lines = Vec::new();
-                    for message in &room.messages {
-                        let text = format!("{}  {}", message.sender, message.body);
+                    for message in self.messages.values() {
+                        let text = self.message_line(message);
                         lines.extend(
                             textwrap::wrap(&text, usize::from(inner.width))
                                 .into_iter()
@@ -211,17 +394,31 @@ impl Chat {
                     let end = lines.len().saturating_sub(self.lines_from_end);
                     lines.drain(end.saturating_sub(height)..end).collect()
                 }
+                Some(_) if !self.history_loaded => vec![Line::from("Loading messages…")],
                 Some(_) => vec![Line::from("No recent messages")],
-                None if self.status.is_empty() => vec![Line::from("No joined rooms")],
+                None if self.status.is_empty() => vec![Line::from("No conversations yet")],
                 None => Vec::new(),
             };
             frame.render_widget(Paragraph::new(lines), inner);
         }
         let footer_text = if self.status.is_empty() {
-            "↑/↓ Rooms   PgUp/PgDn Scroll   End Latest   q Quit"
+            CONTROLS
         } else {
             &self.status
         };
         frame.render_widget(Paragraph::new(footer_text), footer);
     }
+}
+
+fn clean(value: &str, limit: usize, multiline: bool) -> String {
+    value
+        .chars()
+        .filter_map(|ch| match ch {
+            '\n' if multiline => Some('\n'),
+            '\r' | '\t' | '\n' => Some(' '),
+            ch if ch.is_control() => None,
+            ch => Some(ch),
+        })
+        .take(limit)
+        .collect()
 }

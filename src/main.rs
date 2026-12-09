@@ -1,5 +1,5 @@
 mod chat;
-mod matrix;
+mod helper;
 
 use std::{env, error::Error, io::IsTerminal};
 
@@ -12,7 +12,7 @@ use ratatui::{
 };
 use ratatui_image::{StatefulImage, picker::Picker};
 
-const USAGE: &str = "Usage: gossip [IMAGE]\n       gossip chat HOMESERVER USERNAME\n\nPreview a local image or read Matrix chats.";
+const USAGE: &str = "Usage: gossip [IMAGE]\n       gossip chat [messenger|instagram|--fake]\n\nPreview a local image or read Messenger and Instagram chats.";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
@@ -28,15 +28,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("Gossip requires an interactive terminal".into());
     }
     if path.as_deref().is_some_and(|arg| arg == "chat") {
-        let (Some(homeserver), Some(username), None) = (args.next(), args.next(), args.next())
-        else {
+        let mode = args.next();
+        if args.next().is_some() {
             return Err(USAGE.into());
-        };
-        let homeserver = homeserver
-            .into_string()
-            .map_err(|_| "Invalid homeserver URL")?;
-        let username = username.into_string().map_err(|_| "Invalid username")?;
-        return chat::start(homeserver, username);
+        }
+        let mode = mode
+            .map(|arg| arg.into_string().map_err(|_| USAGE))
+            .transpose()?;
+        return chat::start(mode.as_deref());
     }
     if args.next().is_some() {
         return Err(USAGE.into());
