@@ -45,6 +45,15 @@ pub struct Conversation {
     pub id: i64,
     pub network: Network,
     pub title: String,
+    pub kind: ConversationKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum ConversationKind {
+    #[serde(rename = "dm")]
+    Direct,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Deserialize)]

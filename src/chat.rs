@@ -26,7 +26,9 @@ use serde_json::json;
 
 use crate::{
     composer::{Composer, Send},
-    helper::{self, AccountState, Conversation, Helper, Message, MessageState, Network},
+    helper::{
+        self, AccountState, Conversation, ConversationKind, Helper, Message, MessageState, Network,
+    },
 };
 
 const HISTORY_LIMIT: usize = 60;
@@ -434,7 +436,12 @@ impl Chat {
         true
     }
 
-    fn message_lines(&self, message: &Message, width: usize) -> Vec<Line<'static>> {
+    fn message_lines(
+        &self,
+        message: &Message,
+        width: usize,
+        conversation_kind: ConversationKind,
+    ) -> Vec<Line<'static>> {
         if let Some(service) = &message.service {
             return wrap_lines(&clean(service, 4000, true), width);
         }
@@ -455,7 +462,7 @@ impl Chat {
             None => text,
         };
         let bubble = message_bubble(&body, width, message.outgoing);
-        if message.outgoing {
+        if message.outgoing || conversation_kind == ConversationKind::Direct {
             return bubble;
         }
 
@@ -504,16 +511,23 @@ impl Chat {
         frame.render_widget(block, timeline);
         if inner.width > 0 && inner.height > 0 {
             let lines = match room {
-                Some(_) if !self.messages.is_empty() => {
+                Some(room) if !self.messages.is_empty() => {
                     let mut lines = Vec::new();
-                    let mut previous_outgoing = false;
+                    let mut previous_side = None;
                     for message in self.messages.values() {
-                        let outgoing = message.outgoing && message.service.is_none();
-                        if previous_outgoing && outgoing {
+                        let side = message.service.is_none().then_some(message.outgoing);
+                        if let Some(outgoing) = side
+                            && previous_side == side
+                            && (outgoing || room.kind == ConversationKind::Direct)
+                        {
                             lines.push(Line::default());
                         }
-                        lines.extend(self.message_lines(message, usize::from(inner.width)));
-                        previous_outgoing = outgoing;
+                        lines.extend(self.message_lines(
+                            message,
+                            usize::from(inner.width),
+                            room.kind,
+                        ));
+                        previous_side = side;
                     }
                     let height = usize::from(inner.height);
                     self.lines_from_end =
@@ -624,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn incoming_bubble_starts_below_the_author_and_wraps_on_the_left() {
+    fn incoming_bubble_wraps_on_the_left_and_labels_only_non_direct_chats() {
         let chat = Chat {
             users: HashMap::from([(1, "Alice".to_owned())]),
             ..Chat::default()
@@ -642,7 +656,8 @@ mod tests {
         };
         let area = Rect::new(0, 0, 16, 3);
         let mut buffer = Buffer::empty(area);
-        Paragraph::new(chat.message_lines(&message, usize::from(area.width)))
+        let width = usize::from(area.width);
+        Paragraph::new(chat.message_lines(&message, width, ConversationKind::Other))
             .render(area, &mut buffer);
 
         assert_eq!(buffer[(0, 0)].symbol(), "A");
@@ -653,6 +668,13 @@ mod tests {
         }
         assert_eq!(buffer[(0, 1)].bg, INCOMING_BACKGROUND);
         assert_eq!(buffer[(area.width - 1, 1)].bg, Color::Reset);
+
+        buffer.reset();
+        Paragraph::new(chat.message_lines(&message, width, ConversationKind::Direct))
+            .render(area, &mut buffer);
+        assert_eq!(buffer[(0, 0)].bg, INCOMING_BACKGROUND);
+        assert_eq!(buffer[(1, 0)].symbol(), "o");
+        assert_eq!(buffer[(0, 2)].bg, Color::Reset);
     }
 
     #[test]
