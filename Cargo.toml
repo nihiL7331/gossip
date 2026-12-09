@@ -1,0 +1,11 @@
+[package]
+name = "gossip"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+crossterm = "0.29"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+ratatui-image = { version = "11.1", default-features = false }
