@@ -183,10 +183,11 @@ impl History {
             return false;
         }
         self.messages.insert(message.id, message);
-        let reading_oldest = self
-            .viewport
-            .anchor
-            .is_some_and(|position| Some(position.message) == first);
+        let reading_oldest = self.viewport.anchor.is_some()
+            && self
+                .viewport
+                .first_visible
+                .is_some_and(|position| Some(position.message) == first);
         self.trim(reading_oldest);
         true
     }
@@ -218,7 +219,12 @@ impl History {
         height: usize,
     ) -> Vec<Line<'a>> {
         let max_start = lines.len().saturating_sub(height);
-        let anchor = self.viewport.anchor.map_or(max_start, |anchor| {
+        let target = if self.viewport.scroll == 0 {
+            self.viewport.anchor
+        } else {
+            self.viewport.first_visible
+        };
+        let anchor = target.map_or(max_start, |anchor| {
             let index = lines.partition_point(|(position, _)| *position < anchor);
             if index > 0
                 && lines[index - 1].0.message == anchor.message
@@ -237,7 +243,7 @@ impl History {
         let first = lines.get(start).map(|(position, _)| *position);
         if self.viewport.scroll > 0 && start == max_start && !self.has_newer {
             self.viewport.anchor = None;
-        } else if self.viewport.scroll != 0 || self.viewport.anchor.is_some() {
+        } else if self.viewport.scroll != 0 {
             self.viewport.anchor = first;
         }
         self.viewport.first_visible = first;
@@ -341,5 +347,26 @@ mod tests {
         );
         assert!(!history.has_newer);
         assert!(history.has_older);
+    }
+
+    #[test]
+    fn incoming_messages_follow_the_latest_only_when_the_view_is_unpinned() {
+        let mut history = History {
+            queued: None,
+            ..History::default()
+        };
+        history.accept_page(1, Page::Latest, page(1..=12, true));
+        assert_eq!(first_visible(&mut history, 3), Some(10));
+        history.scroll(true, false);
+        assert_eq!(first_visible(&mut history, 3), Some(8));
+
+        assert_eq!(first_visible(&mut history, 8), Some(5));
+        history.insert_live(page(13..=13, false).messages.remove(0));
+        assert_eq!(first_visible(&mut history, 3), Some(8));
+
+        history.jump_to_latest(false);
+        assert_eq!(first_visible(&mut history, 3), Some(11));
+        history.insert_live(page(14..=14, false).messages.remove(0));
+        assert_eq!(first_visible(&mut history, 3), Some(12));
     }
 }

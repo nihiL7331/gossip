@@ -155,7 +155,13 @@ async fn run(
                     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
                         return Ok(());
                     }
-                    if let Some(room) = chat.timeline.filter(|_| chat.editing) {
+                    if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                        chat.history.scroll(key.code == KeyCode::PageUp, chat.history_request.is_some());
+                    } else if key.code == KeyCode::End
+                        && (!chat.editing || key.modifiers.contains(KeyModifiers::CONTROL))
+                    {
+                        chat.jump_to_latest();
+                    } else if let Some(room) = chat.timeline.filter(|_| chat.editing) {
                         let composer = chat.composers.entry(room).or_default();
                         match key.code {
                             KeyCode::Esc => chat.editing = false,
@@ -166,7 +172,6 @@ async fn run(
                                     })).await?;
                                     composer.sending = Some(Send::Request(id));
                                     composer.error = None;
-                                    chat.jump_to_latest();
                                 }
                             }
                             _ => composer.edit(key),
@@ -180,9 +185,6 @@ async fn run(
                                 if key.kind == KeyEventKind::Press && chat.timeline.is_some() => {
                                 chat.editing = true;
                             }
-                            KeyCode::PageUp => chat.history.scroll(true, chat.history_request.is_some()),
-                            KeyCode::PageDown => chat.history.scroll(false, chat.history_request.is_some()),
-                            KeyCode::End => chat.jump_to_latest(),
                             _ => continue,
                         }
                     }
@@ -568,16 +570,16 @@ impl Chat {
         let send_error = composer.and_then(|composer| composer.error.as_deref());
         let footer_text = if let Some(error) = send_error {
             error
-        } else if self.editing {
-            "Enter Send   Esc Back to chats"
         } else if !self.status.is_empty() {
             &self.status
         } else if let Some(error) = self.history.error.as_deref() {
             error
         } else if let Some(page) = loading.filter(|page| *page != Page::Latest) {
             page.loading_text()
-        } else if self.history.at_start {
+        } else if self.history.at_start && !self.editing {
             "Start of available history   PgDn Newer   End Latest"
+        } else if self.editing {
+            "Enter Send   PgUp/PgDn Scroll   Ctrl+End Latest   Esc Chats"
         } else {
             BROWSE_CONTROLS
         };
