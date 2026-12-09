@@ -10,7 +10,7 @@ use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
 use ratatui::{
     DefaultTerminal, Frame,
-    layout::{Constraint, Layout},
+    layout::{Alignment, Constraint, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, List, ListState, Paragraph},
@@ -23,6 +23,7 @@ use crate::helper::{self, AccountState, Conversation, Helper, Message, Network};
 const HISTORY_LIMIT: usize = 60;
 const CONTROLS: &str = "↑/↓ Chats   PgUp/PgDn Scroll   End Latest   q Quit";
 const OUTGOING_BACKGROUND: Color = Color::Rgb(26, 91, 83);
+const INCOMING_BACKGROUND: Color = Color::Rgb(49, 56, 69);
 
 #[derive(Deserialize)]
 struct History {
@@ -345,15 +346,17 @@ impl Chat {
             Some(label) => format!("{label} {text}"),
             None => text,
         };
-        if !message.outgoing {
-            let sender = message
-                .sender_id
-                .and_then(|id| self.users.get(&id))
-                .map_or("Unknown", String::as_str);
-            return wrap_lines(&format!("{sender}  {body}"), width);
+        let bubble = message_bubble(&body, width, message.outgoing);
+        if message.outgoing {
+            return bubble;
         }
 
-        outgoing_bubble(&body, width)
+        let sender = message
+            .sender_id
+            .and_then(|id| self.users.get(&id))
+            .map_or("Unknown", String::as_str);
+        let author = Line::from(Span::styled(sender.to_owned(), Modifier::BOLD));
+        std::iter::once(author).chain(bubble).collect()
     }
 
     fn draw(&mut self, frame: &mut Frame<'_>) {
@@ -425,7 +428,7 @@ fn wrap_lines(text: &str, width: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn outgoing_bubble(text: &str, width: usize) -> Vec<Line<'static>> {
+fn message_bubble(text: &str, width: usize, outgoing: bool) -> Vec<Line<'static>> {
     let padding = usize::from(width >= 5);
     let text_width = (width * 3 / 4).saturating_sub(2 * padding).max(1);
     let rows: Vec<_> = textwrap::wrap(text, text_width)
@@ -433,7 +436,12 @@ fn outgoing_bubble(text: &str, width: usize) -> Vec<Line<'static>> {
         .map(|row| Span::raw(row.into_owned()))
         .collect();
     let widest = rows.iter().map(Span::width).max().unwrap_or_default();
-    let style = Style::new().fg(Color::White).bg(OUTGOING_BACKGROUND);
+    let (alignment, background) = if outgoing {
+        (Alignment::Right, OUTGOING_BACKGROUND)
+    } else {
+        (Alignment::Left, INCOMING_BACKGROUND)
+    };
+    let style = Style::new().fg(Color::White).bg(background);
     rows.into_iter()
         .map(|row| {
             let left = " ".repeat(padding);
@@ -443,7 +451,7 @@ fn outgoing_bubble(text: &str, width: usize) -> Vec<Line<'static>> {
                 row.style(style),
                 Span::styled(right, style),
             ])
-            .right_aligned()
+            .alignment(alignment)
         })
         .collect()
 }
@@ -472,9 +480,10 @@ mod tests {
         let area = Rect::new(0, 0, 16, 3);
         let mut buffer = Buffer::empty(area);
         let mut lines = wrap_lines("Incoming", usize::from(area.width));
-        lines.extend(outgoing_bubble(
+        lines.extend(message_bubble(
             "one two three four",
             usize::from(area.width),
+            true,
         ));
         Paragraph::new(lines).render(area, &mut buffer);
 
@@ -485,5 +494,36 @@ mod tests {
         }
         assert_eq!(buffer[(0, 1)].bg, Color::Reset);
         assert_eq!(buffer[(area.width - 1, 1)].bg, OUTGOING_BACKGROUND);
+    }
+
+    #[test]
+    fn incoming_bubble_starts_below_the_author_and_wraps_on_the_left() {
+        let chat = Chat {
+            users: HashMap::from([(1, "Alice".to_owned())]),
+            ..Chat::default()
+        };
+        let message = Message {
+            id: 1,
+            chat_id: 1,
+            sender_id: Some(1),
+            outgoing: false,
+            text: "one two three four".into(),
+            media: None,
+            service: None,
+            unsupported: None,
+        };
+        let area = Rect::new(0, 0, 16, 3);
+        let mut buffer = Buffer::empty(area);
+        Paragraph::new(chat.message_lines(&message, usize::from(area.width)))
+            .render(area, &mut buffer);
+
+        assert_eq!(buffer[(0, 0)].symbol(), "A");
+        assert_eq!(buffer[(0, 0)].bg, Color::Reset);
+        assert_eq!(buffer[(1, 1)].symbol(), "o");
+        for column in 0..area.width {
+            assert_eq!(buffer[(column, 1)].bg, buffer[(column, 2)].bg);
+        }
+        assert_eq!(buffer[(0, 1)].bg, INCOMING_BACKGROUND);
+        assert_eq!(buffer[(area.width - 1, 1)].bg, Color::Reset);
     }
 }
