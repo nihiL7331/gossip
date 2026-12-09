@@ -484,26 +484,26 @@ impl Chat {
     fn draw(&mut self, frame: &mut Frame<'_>) {
         let [content, footer] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
-        let [rooms, conversation] =
-            Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)])
-                .areas(content);
-        let list_title = if self.editing {
-            Line::from(" Chats ")
+        let conversation = if self.editing {
+            content
         } else {
-            Line::styled(" Chats ", Modifier::BOLD)
+            let [rooms, conversation] =
+                Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)])
+                    .areas(content);
+            let list = List::new(self.rooms.iter().map(|room| {
+                let network = match room.network {
+                    Network::Messenger => "FB",
+                    Network::Instagram => "IG",
+                    Network::Other => "",
+                };
+                format!("[{network}] {}", room.title)
+            }))
+            .block(Block::bordered().title(Line::styled(" Chats ", Modifier::BOLD)))
+            .highlight_symbol("› ")
+            .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+            frame.render_stateful_widget(list, rooms, &mut self.selected);
+            conversation
         };
-        let list = List::new(self.rooms.iter().map(|room| {
-            let network = match room.network {
-                Network::Messenger => "FB",
-                Network::Instagram => "IG",
-                Network::Other => "",
-            };
-            format!("[{network}] {}", room.title)
-        }))
-        .block(Block::bordered().title(list_title))
-        .highlight_symbol("› ")
-        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
-        frame.render_stateful_widget(list, rooms, &mut self.selected);
 
         let room = self
             .timeline
