@@ -89,6 +89,7 @@ impl ImageFiles {
 
 enum ImagePlacement {
     Inline { top: i16, alignment: Alignment },
+    Avatar,
     Fullscreen,
 }
 
@@ -115,6 +116,7 @@ pub struct Photos {
     picker: Option<Picker>,
     root: PathBuf,
     visible: Vec<i32>,
+    avatars: Vec<i32>,
     fullscreen: Option<i32>,
     previews: HashMap<i32, Preview>,
     drafts: HashMap<String, SlicedProtocol>,
@@ -130,6 +132,7 @@ impl Photos {
             picker: kitty_picker(),
             root,
             visible: Vec::new(),
+            avatars: Vec::new(),
             fullscreen: None,
             previews: HashMap::new(),
             drafts: HashMap::new(),
@@ -158,6 +161,7 @@ impl Photos {
 
     pub fn begin_frame(&mut self) {
         self.visible.clear();
+        self.avatars.clear();
         self.fullscreen = None;
         self.clock += 1;
     }
@@ -167,16 +171,7 @@ impl Photos {
     }
 
     pub fn draw_avatar(&mut self, frame: &mut Frame<'_>, area: Rect, id: i32) {
-        self.draw_image(
-            frame,
-            area,
-            id,
-            area.as_size(),
-            ImagePlacement::Inline {
-                top: 0,
-                alignment: Alignment::Center,
-            },
-        );
+        self.draw_image(frame, area, id, area.as_size(), ImagePlacement::Avatar);
     }
 
     pub fn draw_draft_images(
@@ -411,7 +406,11 @@ impl Photos {
         size: Size,
         placement: ImagePlacement,
     ) -> bool {
-        self.visible.push(id);
+        if matches!(placement, ImagePlacement::Avatar) {
+            self.avatars.push(id);
+        } else {
+            self.visible.push(id);
+        }
         let (Some(picker), Some(preview)) = (&self.picker, self.previews.get_mut(&id)) else {
             return false;
         };
@@ -448,6 +447,7 @@ impl Photos {
                     let top = area.height.saturating_sub(protocol.size().height) / 2;
                     (padding / 2, top as i16)
                 }
+                ImagePlacement::Avatar => (padding / 2, 0),
             };
             let position = SignedPosition::from((x as i16, y));
             frame.render_widget(SlicedImage::new(protocol, position), area);
@@ -615,6 +615,7 @@ impl Photos {
         self.visible
             .iter()
             .rev()
+            .chain(&self.avatars)
             .copied()
             .filter(|id| seen.insert(*id))
             .take(CACHE_SIZE)
