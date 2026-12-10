@@ -21,7 +21,10 @@ use ratatui_image::{
 use serde_json::json;
 use tokio::{task::JoinHandle, time::Instant};
 
-use crate::helper::{DownloadedFile, Helper, Media, Reply};
+use crate::{
+    helper::{DownloadedFile, Helper, Message, Reply, local_file},
+    reels,
+};
 
 pub const ROWS: u16 = 6;
 const COLUMNS: u16 = 26;
@@ -67,17 +70,23 @@ impl Photos {
         }
     }
 
-    pub fn file_id(&self, media: &Media) -> Option<i32> {
+    pub fn file_id(&self, message: &Message) -> Option<i32> {
         self.picker.as_ref()?;
-        if media.kind != "photo" || media.view_once {
-            return None;
-        }
-        media
-            .thumbnail
+        message
+            .media
             .as_ref()
-            .map(|thumbnail| thumbnail.file_id)
-            .filter(|id| *id > 0)
-            .or_else(|| (media.size <= FILE_LIMIT && media.file_id > 0).then_some(media.file_id))
+            .filter(|media| media.kind == "photo" && !media.view_once)
+            .and_then(|media| {
+                media
+                    .thumbnail
+                    .as_ref()
+                    .map(|thumbnail| thumbnail.file_id)
+                    .filter(|id| *id > 0)
+                    .or_else(|| {
+                        (media.size <= FILE_LIMIT && media.file_id > 0).then_some(media.file_id)
+                    })
+            })
+            .or_else(|| reels::thumbnail(message))
     }
 
     pub fn begin_frame(&mut self) {
@@ -124,7 +133,7 @@ impl Photos {
             }
         }
         let label = if self.failed.contains(&id) || self.previews.contains_key(&id) {
-            "Photo unavailable"
+            "Preview unavailable"
         } else if self
             .download
             .as_ref()
@@ -134,9 +143,9 @@ impl Photos {
                 .as_ref()
                 .is_some_and(|(decoding, _)| *decoding == id)
         {
-            "Loading photo…"
+            "Loading preview…"
         } else {
-            "[photo]"
+            "[preview]"
         };
         let alignment = if outgoing {
             Alignment::Right
@@ -361,12 +370,9 @@ fn kitty_picker() -> Option<Picker> {
 }
 
 fn decode(root: &Path, path: &Path) -> Option<DynamicImage> {
-    let path = path.canonicalize().ok()?;
-    if !path.starts_with(root.canonicalize().ok()?) {
-        return None;
-    }
+    let path = local_file(root, path)?;
     let metadata = path.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > FILE_LIMIT {
+    if metadata.len() > FILE_LIMIT {
         return None;
     }
     let file = File::open(path).ok()?;

@@ -265,6 +265,8 @@ mod tests {
                     sender_id: None,
                     outgoing: false,
                     text: id.to_string(),
+                    entities: Vec::new(),
+                    link_preview: None,
                     media: None,
                     service: None,
                     unsupported: None,

@@ -17,17 +17,21 @@ use ratatui::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use tokio::time::Instant;
 
 use crate::{
     composer::{Composer, Send},
     helper::{
         self, AccountState, Conversation, ConversationKind, Helper, Message, MessageState, Network,
+        clean,
     },
     history::{History, LinePosition, Page},
     photos::{self, Photos},
+    reels::Reels,
 };
 
-const BROWSE_CONTROLS: &str = "↑/↓ Chats   Enter/→ Write   PgUp/PgDn Scroll   End Latest   q Quit";
+const BROWSE_CONTROLS: &str =
+    "↑/↓ Chats   Enter Write   PgUp/PgDn Scroll   v Reels   End Latest   q Quit";
 const OUTGOING_BACKGROUND: Color = Color::Rgb(26, 91, 83);
 const INCOMING_BACKGROUND: Color = Color::Rgb(49, 56, 69);
 
@@ -123,9 +127,10 @@ pub fn start(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
     }
 
     let result = ratatui::run(|terminal| {
+        let reels = Reels::new(data.clone());
         let photos = Photos::new(data);
         execute!(std::io::stdout(), EnableBracketedPaste)?;
-        let result = runtime.block_on(run(terminal, &mut helper, login, photos));
+        let result = runtime.block_on(run(terminal, &mut helper, login, photos, reels));
         let restore = execute!(std::io::stdout(), DisableBracketedPaste);
         result.and(restore.map_err(Into::into))
     });
@@ -138,6 +143,7 @@ async fn run(
     helper: &mut Helper,
     login: Vec<(Network, String)>,
     mut photos: Photos,
+    mut reels: Reels,
 ) -> Result<(), Box<dyn Error>> {
     let mut keys = EventStream::new();
     let mut chat = Chat {
@@ -158,25 +164,29 @@ async fn run(
             .await?;
         login_requests.push(id);
     }
-    terminal.draw(|frame| chat.draw(frame, &mut photos))?;
+    terminal.draw(|frame| chat.draw(frame, &mut photos, &mut reels))?;
 
     loop {
-        let deadline = photos.deadline();
+        let photo_deadline = photos.deadline();
+        let reel_deadline = reels.deadline();
         tokio::select! {
             () = photos.decoded() => {},
-            () = async {
-                if let Some(deadline) = deadline {
-                    tokio::time::sleep_until(deadline).await;
-                } else {
-                    future::pending::<()>().await;
-                }
-            } => photos.fail_download(),
+            () = reels.finished() => {},
+            () = wait_for_deadline(photo_deadline) => photos.fail_download(),
+            () = wait_for_deadline(reel_deadline) => reels.timeout(helper).await?,
             event = keys.next() => match event.transpose()? {
                 Some(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
                         return Ok(());
                     }
-                    if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                    if reels.is_open() {
+                        if key.code == KeyCode::Char('q') {
+                            return Ok(());
+                        }
+                        if key.kind == KeyEventKind::Press || key.code != KeyCode::Enter {
+                            reels.key(key.code, helper).await?;
+                        }
+                    } else if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
                         chat.history.scroll(key.code == KeyCode::PageUp, chat.history_request.is_some());
                     } else if key.code == KeyCode::End
                         && (!chat.editing || key.modifiers.contains(KeyModifiers::CONTROL))
@@ -200,6 +210,9 @@ async fn run(
                     } else {
                         match key.code {
                             KeyCode::Char('q') => return Ok(()),
+                            KeyCode::Char('v') if key.kind == KeyEventKind::Press && chat.timeline.is_some() => {
+                                reels.open(chat.history.messages.values().rev());
+                            }
                             KeyCode::Up | KeyCode::Char('k') => chat.select_room(-1),
                             KeyCode::Down | KeyCode::Char('j') => chat.select_room(1),
                             KeyCode::Enter | KeyCode::Right | KeyCode::Char('i')
@@ -221,7 +234,7 @@ async fn run(
             },
             frame = helper.receive() => match frame? {
                 helper::Frame::Event(helper::Event::File { file }) => {
-                    if !photos.handle_file(file) {
+                    if !reels.handle_file(&file, helper).await? && !photos.handle_file(file) {
                         continue;
                     }
                 }
@@ -273,7 +286,10 @@ async fn run(
                         if let Some(error) = reply.error {
                             chat.status = clean(&error.message, 255, false);
                         }
-                    } else if !photos.handle_reply(&reply) && !chat.send_reply(reply) {
+                    } else if !photos.handle_reply(&reply)
+                        && !reels.handle_reply(&reply, helper).await?
+                        && !chat.send_reply(reply)
+                    {
                         continue;
                     }
                 }
@@ -282,6 +298,9 @@ async fn run(
 
         let selected = chat.selected_room();
         if selected != chat.timeline {
+            if reels.is_open() {
+                reels.close(helper).await?;
+            }
             chat.set_timeline(selected);
         }
         if let Some(room) = selected
@@ -292,8 +311,16 @@ async fn run(
             chat.history.start_request();
             chat.history_request = Some(HistoryRequest { id, room, page });
         }
-        terminal.draw(|frame| chat.draw(frame, &mut photos))?;
+        terminal.draw(|frame| chat.draw(frame, &mut photos, &mut reels))?;
         photos.request_visible(helper).await?;
+    }
+}
+
+async fn wait_for_deadline(deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        tokio::time::sleep_until(deadline).await;
+    } else {
+        future::pending::<()>().await;
     }
 }
 
@@ -474,7 +501,7 @@ impl Chat {
                 message
                     .media
                     .as_ref()
-                    .filter(|_| !inline_photo)
+                    .filter(|media| !inline_photo || media.kind != "photo")
                     .map(|media| format!("[{}]", clean(&media.kind, 80, false)))
             });
         let body = match attachment {
@@ -499,7 +526,7 @@ impl Chat {
         std::iter::once(author).chain(bubble).collect()
     }
 
-    fn draw(&mut self, frame: &mut Frame<'_>, photos: &mut Photos) {
+    fn draw(&mut self, frame: &mut Frame<'_>, photos: &mut Photos, reels: &mut Reels) {
         photos.begin_frame();
         let [content, footer] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
@@ -523,6 +550,10 @@ impl Chat {
             frame.render_stateful_widget(list, rooms, &mut self.selected);
             conversation
         };
+        if reels.is_open() {
+            reels.draw(frame, conversation, footer);
+            return;
+        }
 
         let room = self
             .timeline
@@ -562,10 +593,7 @@ impl Chat {
                                 TimelineRow::Text(Line::default()),
                             ));
                         }
-                        let photo = message
-                            .media
-                            .as_ref()
-                            .and_then(|media| photos.file_id(media));
+                        let photo = photos.file_id(message);
                         let text = self.message_lines(
                             message,
                             usize::from(inner.width),
@@ -699,19 +727,6 @@ fn message_bubble(text: &str, width: usize, outgoing: bool) -> Vec<Line<'static>
         .collect()
 }
 
-fn clean(value: &str, limit: usize, multiline: bool) -> String {
-    value
-        .chars()
-        .filter_map(|ch| match ch {
-            '\n' if multiline => Some('\n'),
-            '\r' | '\t' | '\n' => Some(' '),
-            ch if ch.is_control() => None,
-            ch => Some(ch),
-        })
-        .take(limit)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
@@ -751,6 +766,8 @@ mod tests {
             sender_id: Some(1),
             outgoing: false,
             text: "one two three four".into(),
+            entities: Vec::new(),
+            link_preview: None,
             media: None,
             service: None,
             unsupported: None,
@@ -820,6 +837,8 @@ mod tests {
                 sender_id: None,
                 outgoing: true,
                 text: "Keep this draft".into(),
+                entities: Vec::new(),
+                link_preview: None,
                 media: None,
                 service: None,
                 unsupported: None,

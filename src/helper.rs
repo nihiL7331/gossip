@@ -1,4 +1,9 @@
-use std::{env, io, path::Path, process::Stdio, time::Duration};
+use std::{
+    env, io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -64,6 +69,9 @@ pub struct Message {
     pub outgoing: bool,
     #[serde(default)]
     pub text: String,
+    #[serde(default)]
+    pub entities: Vec<LinkEntity>,
+    pub link_preview: Option<LinkPreview>,
     pub media: Option<Media>,
     pub service: Option<String>,
     pub unsupported: Option<String>,
@@ -90,6 +98,23 @@ pub struct Media {
     pub view_once: bool,
     #[serde(default)]
     pub size: u64,
+    #[serde(default)]
+    pub audio: i32,
+}
+
+#[derive(Deserialize)]
+pub struct LinkEntity {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub url: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct LinkPreview {
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    pub image: Option<Thumbnail>,
 }
 
 #[derive(Deserialize)]
@@ -101,7 +126,7 @@ pub struct Thumbnail {
 pub struct DownloadedFile {
     pub id: i32,
     pub done: bool,
-    pub path: Option<std::path::PathBuf>,
+    pub path: Option<PathBuf>,
     pub error: Option<String>,
 }
 
@@ -168,6 +193,24 @@ pub struct Reply {
 #[derive(Deserialize)]
 pub struct ReplyError {
     pub message: String,
+}
+
+pub fn local_file(root: &Path, path: &Path) -> Option<PathBuf> {
+    let path = path.canonicalize().ok()?;
+    (path.starts_with(root.canonicalize().ok()?) && path.is_file()).then_some(path)
+}
+
+pub fn clean(value: &str, limit: usize, multiline: bool) -> String {
+    value
+        .chars()
+        .filter_map(|ch| match ch {
+            '\n' if multiline => Some('\n'),
+            '\r' | '\t' | '\n' => Some(' '),
+            ch if ch.is_control() => None,
+            ch => Some(ch),
+        })
+        .take(limit)
+        .collect()
 }
 
 #[derive(Deserialize)]

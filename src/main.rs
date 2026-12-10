@@ -3,6 +3,7 @@ mod composer;
 mod helper;
 mod history;
 mod photos;
+mod reels;
 
 use std::{env, error::Error, io::IsTerminal};
 
