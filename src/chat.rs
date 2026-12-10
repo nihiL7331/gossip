@@ -37,7 +37,7 @@ use crate::{
         MessageState, Network, clean,
     },
     history::{History, LinePosition, Page},
-    photos::{self, PhotoFiles, Photos},
+    photos::{self, ImageFiles, Photos},
     shared_media::{MediaPreview, SharedMedia},
     voice::{PROGRESS_STEPS, VoiceProgress},
 };
@@ -74,10 +74,11 @@ struct HistoryRequest {
 
 enum TimelineRow {
     Text(Line<'static>),
-    Photo {
+    Image {
         id: i32,
         offset: u16,
         outgoing: bool,
+        title: &'static str,
     },
     SharedPreview {
         offset: u16,
@@ -654,9 +655,9 @@ impl Chat {
                     .history
                     .messages
                     .get(&id)
-                    .and_then(PhotoFiles::from_message)
+                    .and_then(ImageFiles::from_message)
                 {
-                    shared_media.view_photo(files, helper).await?;
+                    shared_media.view_image(files, helper).await?;
                 }
                 self.set_message_action(None);
             }
@@ -758,7 +759,7 @@ impl Chat {
         {
             actions.push(MessageAction::Listen);
         }
-        if self.kitty_graphics && message.and_then(PhotoFiles::from_message).is_some() {
+        if self.kitty_graphics && message.and_then(ImageFiles::from_message).is_some() {
             actions.push(MessageAction::OpenImage);
         }
         if let Some(preview) = preview {
@@ -1061,7 +1062,7 @@ impl Chat {
         message: &Message,
         width: usize,
         conversation_kind: ConversationKind,
-        inline_photo: bool,
+        inline_image: bool,
     ) -> Vec<Line<'static>> {
         if let Some(service) = &message.service {
             return wrap_lines(&clean(service, 4000, true), width);
@@ -1077,7 +1078,7 @@ impl Chat {
                     .media
                     .as_ref()
                     .filter(|media| {
-                        !(inline_photo && media.kind == "photo"
+                        !(inline_image && media.image_title().is_some()
                             || preview.is_some_and(MediaPreview::has_video)
                                 && media.kind == "video")
                     })
@@ -1109,7 +1110,7 @@ impl Chat {
         }
 
         if !preview.is_some_and(|preview| preview.preview_only)
-            && (!inline_photo || !body.is_empty())
+            && (!inline_image || !body.is_empty())
         {
             lines.extend(message_bubble(&body, width, message.outgoing));
         }
@@ -1249,12 +1250,12 @@ impl Chat {
                                 TimelineRow::Text(Line::default()),
                             ));
                         }
-                        let photo = photos.file_id(message);
+                        let image = photos.inline_preview(message);
                         let text = self.message_lines(
                             message,
                             usize::from(inner.width),
                             room.kind,
-                            photo.is_some(),
+                            image.is_some(),
                         );
                         let text_rows = text.len();
                         lines.extend(text.into_iter().enumerate().map(|(index, line)| {
@@ -1266,23 +1267,24 @@ impl Chat {
                                 TimelineRow::Text(line),
                             )
                         }));
-                        if let Some(id) = photo {
+                        if let Some((id, title)) = image {
                             lines.extend((0..photos::CARD_ROWS).map(|offset| {
                                 (
                                     LinePosition {
                                         message: message.id,
                                         row: text_rows + usize::from(offset) + 1,
                                     },
-                                    TimelineRow::Photo {
+                                    TimelineRow::Image {
                                         id,
                                         offset,
                                         outgoing: message.outgoing,
+                                        title,
                                     },
                                 )
                             }));
                         }
                         let mut reaction_row =
-                            text_rows + photo.map_or(0, |_| usize::from(photos::CARD_ROWS)) + 1;
+                            text_rows + image.map_or(0, |_| usize::from(photos::CARD_ROWS)) + 1;
                         if MediaPreview::from_message(message).is_some() {
                             lines.extend((0..photos::CARD_ROWS).map(|offset| {
                                 (
@@ -1367,13 +1369,14 @@ impl Chat {
                     match item {
                         TimelineRow::Text(line) if selected => line.patch_style(Modifier::REVERSED),
                         TimelineRow::Text(line) => line,
-                        TimelineRow::Photo {
+                        TimelineRow::Image {
                             id,
                             offset,
                             outgoing,
+                            title,
                         } => {
                             if row == 0 || offset == 0 {
-                                previews.push((id, row as u16, offset, outgoing, selected));
+                                previews.push((id, row as u16, offset, outgoing, selected, title));
                             }
                             Line::default()
                         }
@@ -1387,7 +1390,7 @@ impl Chat {
                 })
                 .collect();
             frame.render_widget(Paragraph::new(lines), inner);
-            for (id, row, skipped, outgoing, selected) in previews {
+            for (id, row, skipped, outgoing, selected, title) in previews {
                 photos.draw_card(
                     frame,
                     inner,
@@ -1397,7 +1400,7 @@ impl Chat {
                         skipped,
                         outgoing,
                         selected,
-                        title: "Image",
+                        title,
                         caption: None,
                     },
                 );
@@ -1659,6 +1662,9 @@ fn message_snippet(message: &Message) -> String {
 }
 
 fn media_label(media: &Media, limit: usize) -> String {
+    if media.kind == "sticker" {
+        return "[Sticker]".into();
+    }
     if let Some(label) = media.audio_label() {
         if media.duration == 0 {
             return format!("[{label}]");

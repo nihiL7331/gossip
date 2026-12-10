@@ -44,26 +44,41 @@ pub struct PreviewCard<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub struct PhotoFiles {
+pub struct ImageFiles {
     original: Option<i32>,
     thumbnail: Option<i32>,
+    title: &'static str,
 }
 
-impl PhotoFiles {
+impl ImageFiles {
     pub fn from_message(message: &Message) -> Option<Self> {
         let media = message.media.as_ref()?;
-        if media.kind != "photo" || media.view_once {
+        let title = media.image_title()?;
+        if media.view_once {
             return None;
         }
-        let original = (media.file_id > 0 && media.size <= FILE_LIMIT).then_some(media.file_id);
+        let supported = media.kind != "sticker"
+            || media.mime.as_deref().is_none_or(|mime| {
+                matches!(
+                    mime,
+                    "" | "application/octet-stream"
+                        | "image/gif"
+                        | "image/jpeg"
+                        | "image/png"
+                        | "image/webp"
+                )
+            });
+        let original =
+            (supported && media.file_id > 0 && media.size <= FILE_LIMIT).then_some(media.file_id);
         let thumbnail = media
             .thumbnail
             .as_ref()
             .map(|thumbnail| thumbnail.file_id)
-            .filter(|id| *id > 0);
+            .filter(|id| *id > 0 && (supported || *id != media.file_id));
         original.or(thumbnail).map(|_| Self {
             original,
             thumbnail,
+            title,
         })
     }
 }
@@ -119,10 +134,20 @@ impl Photos {
         }
     }
 
-    pub fn file_id(&self, message: &Message) -> Option<i32> {
+    pub fn inline_preview(&self, message: &Message) -> Option<(i32, &'static str)> {
         self.picker.as_ref()?;
-        let files = PhotoFiles::from_message(message)?;
-        files.thumbnail.or(files.original)
+        let files = ImageFiles::from_message(message)?;
+        let id = if message.media.as_ref()?.kind == "sticker" {
+            // A sticker's thumbnail can be JPEG even when the file has alpha.
+            files
+                .original
+                .filter(|id| !self.failed.contains(id))
+                .or(files.thumbnail)
+                .or(files.original)
+        } else {
+            files.thumbnail.or(files.original)
+        };
+        Some((id?, files.title))
     }
 
     pub fn begin_frame(&mut self) {
@@ -178,7 +203,7 @@ impl Photos {
         );
     }
 
-    pub fn draw_fullscreen(&mut self, frame: &mut Frame<'_>, area: Rect, files: PhotoFiles) {
+    pub fn draw_fullscreen(&mut self, frame: &mut Frame<'_>, area: Rect, files: ImageFiles) {
         if area.is_empty() {
             return;
         }
@@ -646,6 +671,46 @@ fn decode(root: &Path, path: &Path, edge: u32) -> Option<DynamicImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animated_gif_uses_its_first_frame_and_preserves_transparency() {
+        let directory = tempfile::tempdir().unwrap();
+        let sticker = directory.path().join("sticker.gif");
+        let mut first = image::RgbaImage::new(2, 1);
+        first.put_pixel(1, 0, image::Rgba([255, 0, 0, 255]));
+        let second = image::RgbaImage::from_pixel(2, 1, image::Rgba([0, 0, 255, 255]));
+        let mut encoder = image::codecs::gif::GifEncoder::new(File::create(&sticker).unwrap());
+        encoder.encode_frame(image::Frame::new(first)).unwrap();
+        encoder.encode_frame(image::Frame::new(second)).unwrap();
+        drop(encoder);
+
+        let decoded = decode(directory.path(), &sticker, PREVIEW_EDGE)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0).0[3], 0);
+        assert_eq!(decoded.get_pixel(1, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn sticker_uses_a_still_thumbnail_when_its_full_file_is_unsupported() {
+        let mut message: Message = serde_json::from_value(json!({
+            "id": 20, "chat_id": 1, "outgoing": false,
+            "media": {"kind": "sticker", "file_id": 12, "mime": "video/mp4", "thumbnail": {"file_id": 12}}
+        })).unwrap();
+        assert!(ImageFiles::from_message(&message).is_none());
+        message
+            .media
+            .as_mut()
+            .unwrap()
+            .thumbnail
+            .as_mut()
+            .unwrap()
+            .file_id = 13;
+        let image = ImageFiles::from_message(&message).unwrap();
+        assert_eq!(image.title, "Sticker");
+        assert_eq!(image.thumbnail, Some(13));
+        assert_eq!(image.original, None);
+    }
 
     #[test]
     fn preview_decoder_only_reads_bounded_files_from_the_helper_directory() {

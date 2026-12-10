@@ -28,7 +28,7 @@ use crate::voice::VoiceProgress;
 
 use crate::{
     helper::{DownloadedFile, Helper, Media, Message, Reply, clean, local_file},
-    photos::{PhotoFiles, Photos},
+    photos::{ImageFiles, Photos},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -171,7 +171,7 @@ struct PostViewer {
 
 enum Viewer {
     Post(PostViewer),
-    Photo(PhotoFiles),
+    Image(ImageFiles),
 }
 
 impl PostViewer {
@@ -377,10 +377,10 @@ impl SharedMedia {
         self.start_post_audio(helper).await
     }
 
-    pub async fn view_photo(&mut self, files: PhotoFiles, helper: &mut Helper) -> io::Result<()> {
+    pub async fn view_image(&mut self, files: ImageFiles, helper: &mut Helper) -> io::Result<()> {
         self.cancel(helper).await?;
         self.status.clear();
-        self.viewer = Some(Viewer::Photo(files));
+        self.viewer = Some(Viewer::Image(files));
         Ok(())
     }
 
@@ -479,7 +479,7 @@ impl SharedMedia {
         let [content, footer] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
         let viewer = match self.viewer.as_mut().expect("viewer is open") {
-            Viewer::Photo(files) => {
+            Viewer::Image(files) => {
                 photos.draw_fullscreen(frame, content, *files);
                 frame.render_widget(Paragraph::new("Esc Chat"), footer);
                 return;

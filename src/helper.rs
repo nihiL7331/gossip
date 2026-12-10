@@ -113,6 +113,7 @@ pub enum MessageState {
 #[derive(Deserialize)]
 pub struct Media {
     pub kind: String,
+    pub mime: Option<String>,
     #[serde(default)]
     pub file_id: i32,
     pub thumbnail: Option<Thumbnail>,
@@ -127,6 +128,14 @@ pub struct Media {
 }
 
 impl Media {
+    pub fn image_title(&self) -> Option<&'static str> {
+        match self.kind.as_str() {
+            "photo" => Some("Image"),
+            "sticker" => Some("Sticker"),
+            _ => None,
+        }
+    }
+
     pub fn audio_label(&self) -> Option<&'static str> {
         match self.kind.as_str() {
             "voice" => Some("Voice message"),
