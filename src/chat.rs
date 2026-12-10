@@ -1386,11 +1386,12 @@ impl Chat {
                 Some(room) if !self.history.messages.is_empty() => {
                     let mut lines = Vec::new();
                     let mut previous_side = None;
+                    let (sent, read) = self.history.delivery_markers(room.read_outbox);
                     for message in self.history.messages.values() {
                         let side = message.service.is_none().then_some(message.outgoing);
-                        if side == Some(false)
+                        if let Some(outgoing) = side
                             && previous_side == side
-                            && room.kind == ConversationKind::Direct
+                            && (outgoing || room.kind == ConversationKind::Direct)
                         {
                             lines.push((
                                 LinePosition {
@@ -1463,10 +1464,18 @@ impl Chat {
                             ));
                             reaction_row += 1;
                         }
+                        let marker = if sent == Some(message.id) {
+                            Some(Line::styled("Sent", Modifier::DIM).right_aligned())
+                        } else if read == Some(message.id) {
+                            Some(Line::styled("Read", Color::Cyan).right_aligned())
+                        } else {
+                            None
+                        };
+                        previous_side = if marker.is_some() { None } else { side };
                         lines.extend(
                             reaction_lines(message, usize::from(inner.width))
                                 .into_iter()
-                                .chain(delivery_marker(message, room.read_outbox))
+                                .chain(marker)
                                 .enumerate()
                                 .map(|(index, line)| {
                                     (
@@ -1478,7 +1487,6 @@ impl Chat {
                                     )
                                 }),
                         );
-                        previous_side = side;
                     }
                     self.history
                         .visible(lines, usize::from(inner.height), focused)
@@ -1818,18 +1826,6 @@ fn reaction_lines(message: &Message, width: usize) -> Vec<Line<'static>> {
 
 fn selectable(message: &Message) -> bool {
     message.id > 0 && message.service.is_none()
-}
-
-fn delivery_marker(message: &Message, read_outbox: i64) -> Option<Line<'static>> {
-    if !message.outgoing || message.state != MessageState::Sent || !selectable(message) {
-        return None;
-    }
-    let marker = if message.id <= read_outbox {
-        Line::styled("Read", Color::Cyan)
-    } else {
-        Line::styled("Sent", Modifier::DIM)
-    };
-    Some(marker.right_aligned())
 }
 
 fn message_snippet(message: &Message) -> String {
@@ -2345,21 +2341,22 @@ mod tests {
             )
             .unwrap()
         };
-        let outgoing = message(11, true, "sent");
+        for (id, outgoing, state) in [
+            (7, true, "sent"),
+            (8, true, "sent"),
+            (9, false, "sent"),
+            (10, true, "sent"),
+            (11, true, "sent"),
+            (12, true, "pending"),
+        ] {
+            chat.history.insert_live(message(id, outgoing, state));
+        }
         chat.update(snapshot(10));
-        let position = chat.rooms[0].read_outbox;
-        let sent = delivery_marker(&outgoing, position).unwrap();
-        assert_eq!(sent.spans[0].content, "Sent");
-        assert_eq!(sent.alignment, Some(Alignment::Right));
         assert_eq!(
-            delivery_marker(&message(10, true, "sent"), position)
-                .unwrap()
-                .spans[0]
-                .content,
-            "Read"
+            chat.history.delivery_markers(chat.rooms[0].read_outbox),
+            (Some(11), Some(10))
         );
-        assert!(delivery_marker(&message(10, false, "sent"), position).is_none());
-        assert!(delivery_marker(&message(-1, true, "pending"), position).is_none());
+        assert_eq!(chat.history.delivery_markers(9), (Some(11), Some(8)));
 
         assert!(chat.update(helper::Event::Read {
             chat_id: 1,
@@ -2372,8 +2369,10 @@ mod tests {
             outbox: Some(10)
         }));
         chat.update(snapshot(10));
-        let read = delivery_marker(&outgoing, chat.rooms[0].read_outbox).unwrap();
-        assert_eq!(read.spans[0].content, "Read");
+        assert_eq!(
+            chat.history.delivery_markers(chat.rooms[0].read_outbox),
+            (None, Some(11))
+        );
     }
 
     #[test]

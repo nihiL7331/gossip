@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ops::Bound::{Excluded, Included, Unbounded},
+};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -85,6 +88,35 @@ impl Default for History {
 }
 
 impl History {
+    pub fn delivery_markers(&self, read_outbox: i64) -> (Option<i64>, Option<i64>) {
+        let last_outgoing = |range| {
+            self.messages.range(range).rev().find_map(|(&id, message)| {
+                (id > 0
+                    && message.outgoing
+                    && message.state == MessageState::Sent
+                    && message.service.is_none())
+                .then_some(id)
+            })
+        };
+        let sent = if self.has_newer {
+            None
+        } else {
+            last_outgoing((Excluded(read_outbox), Unbounded))
+        };
+        // A receipt past the loaded window may belong to a newer outgoing message.
+        let read = if !self.has_newer
+            || self
+                .messages
+                .last_key_value()
+                .is_some_and(|(&id, _)| id >= read_outbox)
+        {
+            last_outgoing((Unbounded, Included(read_outbox)))
+        } else {
+            None
+        };
+        (sent, read)
+    }
+
     pub fn scroll(&mut self, older: bool, loading: bool) {
         let at_edge = if older {
             self.viewport.at_top
@@ -452,6 +484,19 @@ mod tests {
         assert_eq!(first_visible(&mut history, 3), Some(11));
         history.insert_live(page(14..=14, false).messages.remove(0));
         assert_eq!(first_visible(&mut history, 3), Some(12));
+    }
+
+    #[test]
+    fn older_pages_do_not_move_receipt_markers_to_earlier_messages() {
+        let mut history = History::default();
+        let mut response = page(1..=4, false);
+        for message in &mut response.messages {
+            message.outgoing = true;
+        }
+        history.accept_page(1, Page::Latest, response);
+        history.has_newer = true;
+        assert_eq!(history.delivery_markers(2), (None, Some(2)));
+        assert_eq!(history.delivery_markers(5), (None, None));
     }
 
     #[test]
