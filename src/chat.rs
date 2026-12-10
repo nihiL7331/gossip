@@ -5,7 +5,10 @@ use std::{
     error::Error,
     fs::OpenOptions,
     future, io,
-    ops::Bound::{Excluded, Unbounded},
+    ops::{
+        Bound::{Excluded, Unbounded},
+        Range,
+    },
     path::PathBuf,
 };
 
@@ -43,6 +46,7 @@ use crate::{
         MessageReply, MessageState, Network, clean,
     },
     history::{History, LinePosition, Page},
+    links,
     photos::{self, ImageFiles, Photos},
     settings::{REACTION_KEYS, Settings},
     shared_media::{MediaPreview, SharedMedia},
@@ -158,7 +162,7 @@ impl HistoryRestore {
 
 enum TimelineRow {
     Text(Line<'static>),
-    Bubble(Line<'static>),
+    Bubble(BubbleRow),
     Receipt(Line<'static>),
     Image {
         id: i32,
@@ -171,10 +175,15 @@ enum TimelineRow {
     },
 }
 
+struct BubbleRow {
+    line: Line<'static>,
+    links: Vec<(Range<u16>, usize)>,
+}
+
 impl TimelineRow {
     fn hitbox(&self, area: Rect, row: u16, outgoing: bool) -> Rect {
         let (width, align) = match self {
-            Self::Text(line) | Self::Bubble(line) => (
+            Self::Text(line) | Self::Bubble(BubbleRow { line, .. }) => (
                 line.width().min(usize::from(area.width)) as u16,
                 line.alignment.unwrap_or_default(),
             ),
@@ -213,6 +222,7 @@ enum MessageAction {
     OpenPost,
     OpenImage,
     OpenInstagram,
+    OpenLink(usize),
     Reply,
     React,
     Delete,
@@ -231,6 +241,7 @@ struct MessageFocus {
 enum Hit {
     Room(i64),
     Message(i64),
+    Link(i64, usize),
     Compose,
     Action(usize),
 }
@@ -746,6 +757,10 @@ impl Chat {
                     self.set_message_action(self.message_actions(id).first().copied());
                     return Ok(MouseUpdate::Redraw);
                 }
+                Some(Hit::Link(id, index)) => {
+                    self.open_message_link(id, index, shared_media).await;
+                    return Ok(MouseUpdate::Redraw);
+                }
                 Some(Hit::Action(index)) => {
                     if let Some(focus) = &self.message_focus {
                         let action = if matches!(focus.action, Some(MessageAction::PickReaction(_)))
@@ -971,6 +986,7 @@ impl Chat {
                     | MessageAction::OpenPost
                     | MessageAction::OpenImage
                     | MessageAction::OpenInstagram
+                    | MessageAction::OpenLink(_)
                     | MessageAction::Reply
                     | MessageAction::React
                     | MessageAction::Delete),
@@ -1025,6 +1041,10 @@ impl Chat {
                 {
                     shared_media.view_image(files, helper).await?;
                 }
+                self.set_message_action(None);
+            }
+            (Some(MessageAction::OpenLink(index)), KeyCode::Enter) if pressed => {
+                self.open_message_link(id, index, shared_media).await;
                 self.set_message_action(None);
             }
             (Some(MessageAction::Listen), KeyCode::Enter) if pressed => {
@@ -1125,6 +1145,20 @@ impl Chat {
                 MessageAction::OpenInstagram
             });
         }
+        if !preview.is_some_and(|preview| preview.preview_only)
+            && let Some(message) = message
+        {
+            let links = links::in_message(message);
+            actions.extend(
+                links::unique_targets(&links)
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(index, url)| {
+                        (!preview.is_some_and(|preview| preview.covers_link(url)))
+                            .then_some(MessageAction::OpenLink(index))
+                    }),
+            );
+        }
         actions.push(MessageAction::Reply);
         if self.can_react(id) {
             actions.push(MessageAction::React);
@@ -1148,6 +1182,15 @@ impl Chat {
 
     fn terminal_video(&self) -> bool {
         cfg!(unix) && self.kitty_graphics
+    }
+
+    async fn open_message_link(&self, id: i64, index: usize, shared_media: &mut SharedMedia) {
+        if let Some(message) = self.history.messages.get(&id) {
+            let links = links::in_message(message);
+            if let Some(url) = links::unique_targets(&links).get(index) {
+                shared_media.open_url(url).await;
+            }
+        }
     }
 
     fn own_reaction(&self, id: i64) -> Option<&str> {
@@ -1525,6 +1568,7 @@ impl Chat {
         }
         let preview = MediaPreview::from_message(message);
         let text = clean(&message.text, 4000, true);
+        let text_len = text.len();
         let attachment = message
             .unsupported
             .as_ref()
@@ -1585,8 +1629,23 @@ impl Chat {
             } else {
                 palette.incoming
             };
+            let prefix = body.len().saturating_sub(text_len);
+            let found_links = links::in_message(message);
+            let targets = links::unique_targets(&found_links);
+            let ranges = found_links
+                .iter()
+                .filter_map(|link| {
+                    let raw = link.range.as_ref()?;
+                    let index = targets
+                        .iter()
+                        .position(|target| *target == link.target.as_ref())?;
+                    let start = prefix + clean(&message.text[..raw.start], 4000, true).len();
+                    let end = prefix + clean(&message.text[..raw.end], 4000, true).len();
+                    (start < end).then_some((start..end, index))
+                })
+                .collect::<Vec<_>>();
             lines.extend(
-                message_bubble(&body, width, message.outgoing, background)
+                message_bubble(&body, width, message.outgoing, background, &ranges)
                     .into_iter()
                     .map(TimelineRow::Bubble),
             );
@@ -1635,7 +1694,7 @@ impl Chat {
         self.message_lines(message, width, kind, inline_image, show_sender)
             .into_iter()
             .map(|row| match row {
-                TimelineRow::Text(line) | TimelineRow::Bubble(line) => line,
+                TimelineRow::Text(line) | TimelineRow::Bubble(BubbleRow { line, .. }) => line,
                 _ => unreachable!("message text contains only headers and bubbles"),
             })
             .collect()
@@ -1981,10 +2040,22 @@ impl Chat {
                     let area = item.hitbox(inner, row as u16, message.outgoing);
                     if !area.is_empty() {
                         self.pointer.targets.push((area, Hit::Message(message.id)));
+                        if let TimelineRow::Bubble(bubble) = item {
+                            for (columns, index) in &bubble.links {
+                                let start = columns.start.min(area.width);
+                                let end = columns.end.min(area.width);
+                                if start < end {
+                                    self.pointer.targets.push((
+                                        Rect::new(area.x + start, area.y, end - start, 1),
+                                        Hit::Link(message.id, *index),
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }
-            let hovered = if let Some(Hit::Message(id)) = self.pointer.hit() {
+            let hovered = if let Some(Hit::Message(id) | Hit::Link(id, _)) = self.pointer.hit() {
                 Some(id)
             } else {
                 None
@@ -2002,12 +2073,14 @@ impl Chat {
                         selected_row = Some(row as u16);
                     }
                     match item {
-                        TimelineRow::Bubble(line) if selected => {
+                        TimelineRow::Bubble(BubbleRow { line, .. }) if selected => {
                             line.patch_style(Modifier::REVERSED)
                         }
-                        TimelineRow::Bubble(line) if hovered => line.patch_style(Modifier::BOLD),
+                        TimelineRow::Bubble(BubbleRow { line, .. }) if hovered => {
+                            line.patch_style(Modifier::BOLD)
+                        }
                         TimelineRow::Text(line)
-                        | TimelineRow::Bubble(line)
+                        | TimelineRow::Bubble(BubbleRow { line, .. })
                         | TimelineRow::Receipt(line) => line,
                         TimelineRow::Image {
                             id,
@@ -2276,6 +2349,10 @@ impl Chat {
             return Vec::new();
         }
         let actions = self.message_actions(id);
+        let link_count = actions
+            .iter()
+            .filter(|action| matches!(action, MessageAction::OpenLink(_)))
+            .count();
         let selected = actions
             .iter()
             .position(|choice| *choice == action)
@@ -2294,6 +2371,17 @@ impl Chat {
                     MessageAction::React => " React ",
                     MessageAction::Delete => " Delete ",
                     MessageAction::OpenInstagram => " Open Instagram ",
+                    MessageAction::OpenLink(link) if link_count > 1 => {
+                        return Span::styled(
+                            format!(" Open link {} ", link + 1),
+                            if index == selected {
+                                highlight
+                            } else {
+                                Style::new()
+                            },
+                        );
+                    }
+                    MessageAction::OpenLink(_) => " Open link ",
                     _ => unreachable!("only top-level actions are listed"),
                 };
                 Span::styled(
@@ -2354,12 +2442,15 @@ fn draw_action_items(
 ) -> Vec<(Rect, Hit)> {
     let mut targets = Vec::new();
     let selected_end: usize = items.iter().take(selected + 1).map(Span::width).sum();
-    let offset = selected_end.saturating_sub(usize::from(area.width)) as u16;
-    let mut start = 0;
+    let width = usize::from(area.width);
+    let offset = selected_end
+        .saturating_sub(width)
+        .min(usize::from(u16::MAX));
+    let mut start = 0_usize;
     for (index, item) in items.iter_mut().enumerate() {
-        let end = start + item.width() as u16;
-        let left = start.saturating_sub(offset).min(area.width);
-        let right = end.saturating_sub(offset).min(area.width);
+        let end = start + item.width();
+        let left = start.saturating_sub(offset).min(width) as u16;
+        let right = end.saturating_sub(offset).min(width) as u16;
         if right > left && area.height > 0 {
             let item_area = Rect::new(area.x + left, area.y, right - left, 1);
             targets.push((item_area, Hit::Action(index)));
@@ -2369,7 +2460,10 @@ fn draw_action_items(
         }
         start = end;
     }
-    frame.render_widget(Paragraph::new(Line::from(items)).scroll((0, offset)), area);
+    frame.render_widget(
+        Paragraph::new(Line::from(items)).scroll((0, offset as u16)),
+        area,
+    );
     targets
 }
 
@@ -2518,14 +2612,16 @@ fn message_bubble(
     width: usize,
     outgoing: bool,
     background: Color,
-) -> Vec<Line<'static>> {
+    links: &[(Range<usize>, usize)],
+) -> Vec<BubbleRow> {
     let padding = usize::from(width >= 5);
     let text_width = (width * 3 / 4).saturating_sub(2 * padding).max(1);
-    let rows: Vec<_> = textwrap::wrap(text, text_width)
-        .into_iter()
-        .map(|row| Span::raw(row.into_owned()))
-        .collect();
-    let widest = rows.iter().map(Span::width).max().unwrap_or_default();
+    let rows = textwrap::wrap(text, text_width);
+    let widest = rows
+        .iter()
+        .map(|row| Span::raw(row.as_ref()).width())
+        .max()
+        .unwrap_or_default();
     let alignment = if outgoing {
         Alignment::Right
     } else {
@@ -2534,16 +2630,50 @@ fn message_bubble(
     let style = Style::new()
         .fg(bubble_foreground(background))
         .bg(background);
+    let link_style = style.add_modifier(Modifier::UNDERLINED).fg(
+        if bubble_foreground(background) == Color::Black {
+            Color::Rgb(0, 49, 142)
+        } else {
+            Color::Rgb(142, 204, 255)
+        },
+    );
+    let mut next = 0;
     rows.into_iter()
         .map(|row| {
             let left = " ".repeat(padding);
-            let right = " ".repeat(widest - row.width() + padding);
-            Line::from(vec![
-                Span::styled(left, style),
-                row.style(style),
-                Span::styled(right, style),
-            ])
-            .alignment(alignment)
+            let right = " ".repeat(widest - Span::raw(row.as_ref()).width() + padding);
+            let mut spans = vec![Span::styled(left, style)];
+            let mut clickable = Vec::new();
+            let mut cursor = 0;
+            if !links.is_empty()
+                && let Some(found) = text[next..].find(row.as_ref())
+            {
+                let start = next + found;
+                next = start + row.len();
+                for (link, index) in links {
+                    let from = link.start.saturating_sub(start).max(cursor);
+                    let to = link.end.saturating_sub(start).min(row.len());
+                    if from >= to {
+                        continue;
+                    }
+                    if cursor < from {
+                        spans.push(Span::styled(row[cursor..from].to_owned(), style));
+                    }
+                    spans.push(Span::styled(row[from..to].to_owned(), link_style));
+                    let start_col = padding + Span::raw(&row[..from]).width();
+                    let end_col = padding + Span::raw(&row[..to]).width();
+                    clickable.push((start_col as u16..end_col as u16, *index));
+                    cursor = to;
+                }
+            }
+            if cursor < row.len() {
+                spans.push(Span::styled(row[cursor..].to_owned(), style));
+            }
+            spans.push(Span::styled(right, style));
+            BubbleRow {
+                line: Line::from(spans).alignment(alignment),
+                links: clickable,
+            }
         })
         .collect()
 }
@@ -2554,6 +2684,27 @@ mod tests {
     use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
 
     use super::*;
+
+    #[test]
+    fn a_wrapped_url_keeps_its_blue_clickable_spans() {
+        let text = "See https://example.test/a/very/long/address now";
+        let end = text.rfind(' ').unwrap();
+        let rows = message_bubble(text, 22, false, INCOMING_BACKGROUND, &[(4..end, 0)]);
+        let blue = Color::Rgb(142, 204, 255);
+        let colored = rows
+            .iter()
+            .flat_map(|row| row.line.spans.iter())
+            .filter(|span| span.style.fg == Some(blue))
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert_eq!(colored, &text[4..end]);
+        assert!(rows.iter().filter(|row| !row.links.is_empty()).count() > 1);
+        assert!(
+            rows.iter()
+                .flat_map(|row| &row.links)
+                .all(|(range, index)| range.start < range.end && *index == 0)
+        );
+    }
 
     #[test]
     fn selection_highlights_the_body_without_highlighting_sender_or_quote() {
@@ -2575,12 +2726,17 @@ mod tests {
         let area = Rect::new(0, 0, 16, 3);
         let mut buffer = Buffer::empty(area);
         let mut lines = wrap_lines("Incoming", usize::from(area.width));
-        lines.extend(message_bubble(
-            "one two three four",
-            usize::from(area.width),
-            true,
-            OUTGOING_BACKGROUND,
-        ));
+        lines.extend(
+            message_bubble(
+                "one two three four",
+                usize::from(area.width),
+                true,
+                OUTGOING_BACKGROUND,
+                &[],
+            )
+            .into_iter()
+            .map(|bubble| bubble.line),
+        );
         Paragraph::new(lines).render(area, &mut buffer);
 
         assert_eq!(buffer[(0, 0)].symbol(), "I");

@@ -4,6 +4,7 @@ mod clipboard;
 mod composer;
 mod helper;
 mod history;
+mod links;
 mod photos;
 mod settings;
 mod shared_media;

@@ -78,6 +78,12 @@ pub struct MediaPreview<'a> {
 }
 
 impl<'a> MediaPreview<'a> {
+    pub fn covers_link(self, url: &str) -> bool {
+        self.link
+            .zip(instagram_link(url))
+            .is_some_and(|(current, other)| current.same_target(other))
+    }
+
     pub fn from_message(message: &'a Message) -> Option<Self> {
         if message.service.is_some() {
             return None;
@@ -570,14 +576,18 @@ impl SharedMedia {
     }
 
     pub async fn open_browser(&mut self, preview: MediaPreview<'_>) {
-        self.stop_voice().await;
-        if let Some(link) = preview.link
-            && self.external.is_none()
-        {
+        if let Some(link) = preview.link {
             let url = match link {
                 InstagramLink::Reel(code) => format!("https://www.instagram.com/reel/{code}/"),
                 InstagramLink::Post { url, .. } | InstagramLink::ReelShare(url) => url.to_owned(),
             };
+            self.open_url(&url).await;
+        }
+    }
+
+    pub async fn open_url(&mut self, url: &str) {
+        self.stop_voice().await;
+        if self.external.is_none() {
             let mut browser = Command::new("xdg-open");
             browser.stdin(Stdio::null()).arg(url);
             self.launch(browser, External::Browser);
@@ -968,7 +978,7 @@ impl SharedMedia {
                 self.external = Some((child, kind));
                 self.status = match kind {
                     External::Video => "Playing in mpv",
-                    External::Browser => "Opening Instagram…",
+                    External::Browser => "Opening browser…",
                     External::Audio(AudioKind::Post) => "",
                     External::Audio(AudioKind::VoiceMessage { .. }) => {
                         "Playing audio   s Stop   Esc Write"
@@ -1010,7 +1020,7 @@ impl SharedMedia {
             (false, External::Audio(AudioKind::VoiceMessage { .. })) => {
                 "mpv could not play this audio".into()
             }
-            (false, External::Browser) => "Could not open Instagram in the browser".into(),
+            (false, External::Browser) => "Could not open the link in the browser".into(),
         };
     }
 }

@@ -192,6 +192,8 @@ pub struct LinkEntity {
     #[serde(rename = "type")]
     pub kind: String,
     pub url: Option<String>,
+    pub offset: Option<i64>,
+    pub length: Option<i64>,
 }
 
 #[derive(Deserialize)]
