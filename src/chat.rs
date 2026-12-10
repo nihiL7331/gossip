@@ -1989,10 +1989,9 @@ impl Chat {
                         selected_row = Some(row as u16);
                     }
                     match item {
-                        TimelineRow::Bubble(line) if selected => {
-                            line.patch_style(Modifier::REVERSED)
+                        TimelineRow::Bubble(line) if selected || hovered => {
+                            highlight_bubble(line, selected)
                         }
-                        TimelineRow::Bubble(line) if hovered => line.patch_style(Modifier::BOLD),
                         TimelineRow::Text(line)
                         | TimelineRow::Bubble(line)
                         | TimelineRow::Receipt(line) => line,
@@ -2506,13 +2505,18 @@ fn message_bubble(
     outgoing: bool,
     background: Color,
 ) -> Vec<Line<'static>> {
-    let padding = usize::from(width >= 5);
-    let text_width = (width * 3 / 4).saturating_sub(2 * padding).max(1);
+    let bubble_width = width * 3 / 4;
+    let rounded = bubble_width >= 6;
+    let padding = usize::from(bubble_width >= 4);
+    let text_width = bubble_width
+        .saturating_sub(2 * (padding + usize::from(rounded)))
+        .max(1);
     let rows: Vec<_> = textwrap::wrap(text, text_width)
         .into_iter()
         .map(|row| Span::raw(row.into_owned()))
         .collect();
     let widest = rows.iter().map(Span::width).max().unwrap_or_default();
+    let height = rows.len();
     let alignment = if outgoing {
         Alignment::Right
     } else {
@@ -2521,18 +2525,50 @@ fn message_bubble(
     let style = Style::new()
         .fg(bubble_foreground(background))
         .bg(background);
+    let edge_style = Style::new().fg(background);
     rows.into_iter()
-        .map(|row| {
+        .enumerate()
+        .map(|(index, row)| {
             let left = " ".repeat(padding);
             let right = " ".repeat(widest - row.width() + padding);
-            Line::from(vec![
+            let mut spans = Vec::with_capacity(if rounded { 5 } else { 3 });
+            let (left_edge, right_edge) = match (height, index) {
+                (1, _) => ("◖", "◗"),
+                (_, 0) => ("╭", "╮"),
+                _ if index + 1 == height => ("╰", "╯"),
+                _ => ("▐", "▌"),
+            };
+            if rounded {
+                spans.push(Span::styled(left_edge, edge_style));
+            }
+            spans.extend([
                 Span::styled(left, style),
                 row.style(style),
                 Span::styled(right, style),
-            ])
-            .alignment(alignment)
+            ]);
+            if rounded {
+                spans.push(Span::styled(right_edge, edge_style));
+            }
+            Line::from(spans).alignment(alignment)
         })
         .collect()
+}
+
+fn highlight_bubble(mut line: Line<'static>, selected: bool) -> Line<'static> {
+    for span in &mut line.spans {
+        if span.style.bg.is_some() {
+            let modifier = if selected {
+                Modifier::REVERSED
+            } else {
+                Modifier::BOLD
+            };
+            span.style = span.style.add_modifier(modifier);
+        } else if selected && let Some(fill) = span.style.fg {
+            // Match the reversed fill while keeping the curved edge on the canvas.
+            span.style = span.style.fg(bubble_foreground(fill));
+        }
+    }
+    line
 }
 
 #[cfg(test)]
@@ -2558,8 +2594,29 @@ mod tests {
     }
 
     #[test]
+    fn single_line_bubbles_use_foreground_caps_and_keep_them_rounded_when_selected() {
+        let line = message_bubble("Hi", 20, false, INCOMING_BACKGROUND).remove(0);
+        let area = Rect::new(0, 0, 20, 1);
+        let mut buffer = Buffer::empty(area);
+        Paragraph::new(line.clone()).render(area, &mut buffer);
+        assert_eq!(buffer[(0, 0)].symbol(), "◖");
+        assert_eq!(buffer[(0, 0)].fg, INCOMING_BACKGROUND);
+        assert_eq!(buffer[(0, 0)].bg, Color::Reset);
+        assert_eq!(buffer[(1, 0)].symbol(), " ");
+        assert_eq!(buffer[(1, 0)].bg, INCOMING_BACKGROUND);
+        assert_eq!(buffer[(2, 0)].symbol(), "H");
+        assert_eq!(buffer[(5, 0)].symbol(), "◗");
+
+        buffer.reset();
+        Paragraph::new(highlight_bubble(line, true)).render(area, &mut buffer);
+        assert_eq!(buffer[(0, 0)].fg, bubble_foreground(INCOMING_BACKGROUND));
+        assert!(!buffer[(0, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(buffer[(2, 0)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
     fn outgoing_bubble_has_a_right_aligned_background_across_wrapped_lines() {
-        let area = Rect::new(0, 0, 16, 3);
+        let area = Rect::new(0, 0, 16, 4);
         let mut buffer = Buffer::empty(area);
         let mut lines = wrap_lines("Incoming", usize::from(area.width));
         lines.extend(message_bubble(
@@ -2576,7 +2633,12 @@ mod tests {
             assert_eq!(buffer[(column, 1)].bg, buffer[(column, 2)].bg);
         }
         assert_eq!(buffer[(0, 1)].bg, Color::Reset);
-        assert_eq!(buffer[(area.width - 1, 1)].bg, OUTGOING_BACKGROUND);
+        assert_eq!(buffer[(area.width - 2, 1)].bg, OUTGOING_BACKGROUND);
+        for (row, glyph) in [(1, "╮"), (2, "▌"), (3, "╯")] {
+            assert_eq!(buffer[(area.width - 1, row)].symbol(), glyph);
+            assert_eq!(buffer[(area.width - 1, row)].fg, OUTGOING_BACKGROUND);
+            assert_eq!(buffer[(area.width - 1, row)].bg, Color::Reset);
+        }
     }
 
     #[test]
@@ -2601,7 +2663,7 @@ mod tests {
             unsupported: None,
             state: MessageState::Sent,
         };
-        let area = Rect::new(0, 0, 16, 3);
+        let area = Rect::new(0, 0, 20, 3);
         let mut buffer = Buffer::empty(area);
         let width = usize::from(area.width);
         Paragraph::new(chat.message_text_lines(
@@ -2615,11 +2677,13 @@ mod tests {
 
         assert_eq!(buffer[(0, 0)].symbol(), "A");
         assert_eq!(buffer[(0, 0)].bg, Color::Reset);
-        assert_eq!(buffer[(1, 1)].symbol(), "o");
+        assert_eq!(buffer[(2, 1)].symbol(), "o");
         for column in 0..area.width {
             assert_eq!(buffer[(column, 1)].bg, buffer[(column, 2)].bg);
         }
-        assert_eq!(buffer[(0, 1)].bg, INCOMING_BACKGROUND);
+        assert_eq!(buffer[(0, 1)].symbol(), "╭");
+        assert_eq!(buffer[(0, 2)].symbol(), "╰");
+        assert_eq!(buffer[(1, 1)].bg, INCOMING_BACKGROUND);
         assert_eq!(buffer[(area.width - 1, 1)].bg, Color::Reset);
 
         buffer.reset();
@@ -2631,7 +2695,7 @@ mod tests {
             false,
         ))
         .render(area, &mut buffer);
-        assert_eq!(buffer[(0, 0)].bg, INCOMING_BACKGROUND);
+        assert_eq!(buffer[(1, 0)].bg, INCOMING_BACKGROUND);
 
         buffer.reset();
         Paragraph::new(chat.message_text_lines(
@@ -2642,8 +2706,8 @@ mod tests {
             true,
         ))
         .render(area, &mut buffer);
-        assert_eq!(buffer[(0, 0)].bg, INCOMING_BACKGROUND);
-        assert_eq!(buffer[(1, 0)].symbol(), "o");
+        assert_eq!(buffer[(1, 0)].bg, INCOMING_BACKGROUND);
+        assert_eq!(buffer[(2, 0)].symbol(), "o");
         assert_eq!(buffer[(0, 2)].bg, Color::Reset);
     }
 
@@ -2779,7 +2843,7 @@ mod tests {
 
         assert_eq!(lines[0].spans[0].content, "↪ Can you make it?");
         assert_eq!(lines[0].alignment, Some(Alignment::Right));
-        assert_eq!(lines[1].spans[1].content, "Yes");
+        assert_eq!(lines[1].spans[2].content, "Yes");
     }
 
     #[test]
