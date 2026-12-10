@@ -68,6 +68,8 @@ pub struct Message {
     pub sender_id: Option<i64>,
     pub outgoing: bool,
     #[serde(default)]
+    pub deletable: bool,
+    #[serde(default)]
     pub text: String,
     #[serde(default)]
     pub entities: Vec<LinkEntity>,

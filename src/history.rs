@@ -41,7 +41,7 @@ pub struct HistoryPage {
     backup_more: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LinePosition {
     pub message: i64,
     pub row: usize,
@@ -51,6 +51,7 @@ pub struct LinePosition {
 struct Viewport {
     anchor: Option<LinePosition>,
     first_visible: Option<LinePosition>,
+    last_visible: Option<LinePosition>,
     scroll: isize,
     at_top: bool,
     at_bottom: bool,
@@ -99,8 +100,20 @@ impl History {
             };
             return;
         }
-        if loading || self.queued.is_some() {
+        if self.request_more(older, loading) || loading || self.queued.is_some() {
             return;
+        }
+        if older && self.error.is_none() {
+            self.at_start = true;
+        } else if !older && !self.has_newer {
+            self.at_start = false;
+            self.viewport.anchor = None;
+        }
+    }
+
+    pub fn request_more(&mut self, older: bool, loading: bool) -> bool {
+        if loading || self.queued.is_some() {
+            return false;
         }
         self.queued = if older && self.has_older {
             self.messages
@@ -117,10 +130,16 @@ impl History {
             self.error = None;
             self.at_start = false;
             self.viewport.anchor = self.viewport.first_visible;
-        } else if older && self.error.is_none() {
-            self.at_start = true;
-        } else if !older && !self.has_newer {
-            self.at_start = false;
+        }
+        self.queued.is_some()
+    }
+
+    pub fn last_visible_message(&self) -> Option<i64> {
+        self.viewport.last_visible.map(|position| position.message)
+    }
+
+    pub fn stop_focusing_message(&mut self) {
+        if self.viewport.at_bottom && !self.has_newer {
             self.viewport.anchor = None;
         }
     }
@@ -212,7 +231,12 @@ impl History {
         }
     }
 
-    pub fn visible<Row>(&mut self, mut lines: Vec<(LinePosition, Row)>, height: usize) -> Vec<Row> {
+    pub fn visible<Row>(
+        &mut self,
+        mut lines: Vec<(LinePosition, Row)>,
+        height: usize,
+        focused: Option<i64>,
+    ) -> Vec<(LinePosition, Row)> {
         let max_start = lines.len().saturating_sub(height);
         let target = if self.viewport.scroll == 0 {
             self.viewport.anchor
@@ -232,11 +256,27 @@ impl History {
                 index
             }
         });
-        let start = anchor
+        let mut start = anchor
             .saturating_add_signed(self.viewport.scroll)
             .min(max_start);
+        if let Some(focused) = focused {
+            let first_row = LinePosition {
+                message: focused,
+                row: 1,
+            };
+            let first = lines.partition_point(|(position, _)| *position < first_row);
+            let after = lines.partition_point(|(position, _)| position.message <= focused);
+            if first < after {
+                if after <= start {
+                    start = after.saturating_sub(1).min(max_start);
+                } else if first >= start.saturating_add(height) {
+                    start = (first + 1).saturating_sub(height).min(max_start);
+                }
+                self.viewport.anchor = lines.get(start).map(|(position, _)| *position);
+            }
+        }
         let first = lines.get(start).map(|(position, _)| *position);
-        if self.viewport.scroll > 0 && start == max_start && !self.has_newer {
+        if focused.is_none() && self.viewport.scroll > 0 && start == max_start && !self.has_newer {
             self.viewport.anchor = None;
         } else if self.viewport.scroll != 0 {
             self.viewport.anchor = first;
@@ -247,7 +287,12 @@ impl History {
         self.viewport.scroll = 0;
         self.viewport.step = height.saturating_sub(1).max(1) as isize;
         let end = start.saturating_add(height).min(lines.len());
-        lines.drain(start..end).map(|(_, line)| line).collect()
+        self.viewport.last_visible = lines[start..end]
+            .iter()
+            .rev()
+            .find(|(position, _)| position.row != 0)
+            .map(|(position, _)| *position);
+        lines.drain(start..end).collect()
     }
 }
 
@@ -264,6 +309,7 @@ mod tests {
                     chat_id: 1,
                     sender_id: None,
                     outgoing: false,
+                    deletable: false,
                     text: id.to_string(),
                     entities: Vec::new(),
                     link_preview: None,
@@ -293,7 +339,7 @@ mod tests {
                 )
             })
             .collect();
-        history.visible(rows, height);
+        history.visible(rows, height, None);
         history
             .viewport
             .first_visible
@@ -367,5 +413,30 @@ mod tests {
         assert_eq!(first_visible(&mut history, 3), Some(11));
         history.insert_live(page(14..=14, false).messages.remove(0));
         assert_eq!(first_visible(&mut history, 3), Some(12));
+    }
+
+    #[test]
+    fn focus_scrolls_a_selected_message_into_view_in_both_directions() {
+        let mut history = History::default();
+        let rows = || {
+            (1..=12)
+                .map(|id| {
+                    (
+                        LinePosition {
+                            message: id,
+                            row: 1,
+                        },
+                        id,
+                    )
+                })
+                .collect()
+        };
+        history.visible(rows(), 3, None);
+        assert_eq!(history.last_visible_message(), Some(12));
+
+        let older = history.visible(rows(), 3, Some(4));
+        assert_eq!(older[0].0.message, 4);
+        let newer = history.visible(rows(), 3, Some(10));
+        assert_eq!(newer.last().map(|(position, _)| position.message), Some(10));
     }
 }

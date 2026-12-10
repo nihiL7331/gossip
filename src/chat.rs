@@ -1,9 +1,17 @@
-use std::{collections::HashMap, env, error::Error, fs::OpenOptions, future, path::PathBuf};
+use std::{
+    collections::HashMap,
+    env,
+    error::Error,
+    fs::OpenOptions,
+    future, io,
+    ops::Bound::{Excluded, Unbounded},
+    path::PathBuf,
+};
 
 use crossterm::{
     event::{
-        DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEventKind,
-        KeyModifiers,
+        DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent,
+        KeyEventKind, KeyModifiers,
     },
     execute,
 };
@@ -31,7 +39,7 @@ use crate::{
 };
 
 const BROWSE_CONTROLS: &str =
-    "↑/↓ Chats   Enter Write   r Reply   PgUp/PgDn Scroll   v Reels   End Latest   q Quit";
+    "↑/↓ Chats   Enter Write   PgUp/PgDn Scroll   v Reels   End Latest   q Quit";
 const OUTGOING_BACKGROUND: Color = Color::Rgb(26, 91, 83);
 const INCOMING_BACKGROUND: Color = Color::Rgb(49, 56, 69);
 
@@ -55,9 +63,17 @@ enum TimelineRow {
     },
 }
 
-struct ReplyPicker {
-    messages: Vec<i64>,
-    selected: ListState,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MessageAction {
+    Reply,
+    Delete,
+    ConfirmDelete,
+}
+
+struct MessageFocus {
+    id: i64,
+    action: Option<MessageAction>,
+    moving_older: Option<bool>,
 }
 
 #[derive(Default)]
@@ -70,7 +86,8 @@ struct Chat {
     history_request: Option<HistoryRequest>,
     status: String,
     composers: HashMap<i64, Composer>,
-    reply_picker: Option<ReplyPicker>,
+    message_focus: Option<MessageFocus>,
+    delete_request: Option<(u64, i64)>,
     editing: bool,
 }
 
@@ -192,13 +209,8 @@ async fn run(
                         if key.kind == KeyEventKind::Press || key.code != KeyCode::Enter {
                             reels.key(key.code, helper).await?;
                         }
-                    } else if chat.reply_picker.is_some() {
-                        if key.code == KeyCode::Char('q') {
-                            return Ok(());
-                        }
-                        if key.kind == KeyEventKind::Press || key.code != KeyCode::Enter {
-                            chat.reply_key(key.code);
-                        }
+                    } else if chat.message_focus.is_some() {
+                        chat.message_key(key, helper).await?;
                     } else if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
                         chat.history.scroll(key.code == KeyCode::PageUp, chat.history_request.is_some());
                     } else if key.code == KeyCode::End
@@ -209,6 +221,7 @@ async fn run(
                         let composer = chat.composers.entry(room).or_default();
                         match key.code {
                             KeyCode::Esc => chat.editing = false,
+                            KeyCode::Up if composer.sending.is_none() => chat.focus_visible_message(),
                             KeyCode::Enter if key.kind == KeyEventKind::Press => {
                                 if let Some(text) = composer.message() {
                                     let id = helper.request("send_text", json!({
@@ -227,9 +240,6 @@ async fn run(
                             KeyCode::Char('v') if key.kind == KeyEventKind::Press && chat.timeline.is_some() => {
                                 reels.open(chat.history.messages.values().rev());
                             }
-                            KeyCode::Char('r') if key.kind == KeyEventKind::Press && chat.timeline.is_some() => {
-                                chat.open_reply_picker();
-                            }
                             KeyCode::Up | KeyCode::Char('k') => chat.select_room(-1),
                             KeyCode::Down | KeyCode::Char('j') => chat.select_room(1),
                             KeyCode::Enter | KeyCode::Right | KeyCode::Char('i')
@@ -240,7 +250,7 @@ async fn run(
                         }
                     }
                 }
-                Some(Event::Paste(text)) if chat.editing => {
+                Some(Event::Paste(text)) if chat.editing && chat.message_focus.is_none() => {
                     if let Some(room) = chat.timeline {
                         chat.composers.entry(room).or_default().paste(&text);
                     }
@@ -303,7 +313,7 @@ async fn run(
                         if let Some(error) = reply.error {
                             chat.status = clean(&error.message, 255, false);
                         }
-                    } else if !photos.handle_reply(&reply)
+                    } else if !chat.finish_delete(&reply) && !photos.handle_reply(&reply)
                         && !reels.handle_reply(&reply, helper).await?
                         && !chat.send_reply(reply)
                     {
@@ -361,72 +371,176 @@ impl Chat {
     fn set_timeline(&mut self, room: Option<i64>) {
         self.timeline = room;
         self.editing = false;
-        self.reply_picker = None;
+        self.message_focus = None;
         self.history = History::default();
     }
 
-    fn open_reply_picker(&mut self) {
-        let Some(room) = self.timeline else { return };
-        if self
-            .composers
-            .get(&room)
-            .is_some_and(|composer| composer.sending.is_some())
-        {
-            return;
-        }
-        let messages: Vec<_> = self
+    fn focus_visible_message(&mut self) {
+        let last = self.history.last_visible_message().unwrap_or(i64::MAX);
+        if let Some(message) = self
             .history
             .messages
-            .values()
+            .range(..=last)
             .rev()
-            .filter(|message| message.id > 0 && message.service.is_none())
-            .map(|message| message.id)
-            .collect();
-        let mut selected = ListState::default();
-        selected.select((!messages.is_empty()).then_some(0));
-        self.reply_picker = Some(ReplyPicker { messages, selected });
+            .map(|(_, message)| message)
+            .find(|message| selectable(message))
+        {
+            self.focus_message(message.id);
+        }
     }
 
-    fn reply_key(&mut self, key: KeyCode) {
-        if matches!(key, KeyCode::Esc | KeyCode::Char('r')) {
-            self.reply_picker = None;
+    fn focus_message(&mut self, id: i64) {
+        self.message_focus = Some(MessageFocus {
+            id,
+            action: None,
+            moving_older: None,
+        });
+    }
+
+    fn clear_message_focus(&mut self) {
+        self.message_focus = None;
+        self.history.stop_focusing_message();
+    }
+
+    fn adjacent_message(&self, id: i64, older: bool) -> Option<i64> {
+        let message = if older {
+            self.history
+                .messages
+                .range(..id)
+                .rev()
+                .map(|(_, message)| message)
+                .find(|message| selectable(message))
+        } else {
+            self.history
+                .messages
+                .range((Excluded(id), Unbounded))
+                .map(|(_, message)| message)
+                .find(|message| selectable(message))
+        };
+        message.map(|message| message.id)
+    }
+
+    fn move_message(&mut self, older: bool) {
+        let Some(focus) = &self.message_focus else {
+            return;
+        };
+        if focus.moving_older.is_some() {
             return;
         }
-        let Some(picker) = &mut self.reply_picker else {
-            return;
-        };
-        let Some(index) = picker.selected.selected() else {
-            return;
-        };
-        match key {
-            KeyCode::Up | KeyCode::Char('k') => {
-                picker.selected.select(Some(index.saturating_sub(1)))
+        if let Some(id) = self.adjacent_message(focus.id, older) {
+            self.focus_message(id);
+        } else if self
+            .history
+            .request_more(older, self.history_request.is_some())
+        {
+            if let Some(focus) = &mut self.message_focus {
+                focus.moving_older = Some(older);
             }
-            KeyCode::Down | KeyCode::Char('j') => picker
-                .selected
-                .select(Some((index + 1).min(picker.messages.len() - 1))),
-            KeyCode::Enter => {
-                let id = picker.messages[index];
-                let Some(room) = self.current_room() else {
-                    return;
-                };
-                let Some(target) = self.history.messages.get(&id) else {
-                    return;
-                };
-                let reply = ReplyTarget {
-                    message_id: id,
-                    preview: self.reply_preview(target, room.kind),
-                };
-                let composer = self.composers.entry(room.id).or_default();
-                if composer.sending.is_none() {
-                    composer.reply_to = Some(reply);
-                    composer.error = None;
-                    self.reply_picker = None;
-                    self.editing = true;
+        } else if !older {
+            self.clear_message_focus();
+        }
+    }
+
+    async fn message_key(&mut self, key: KeyEvent, helper: &mut Helper) -> io::Result<()> {
+        let Some(focus) = &self.message_focus else {
+            return Ok(());
+        };
+        let id = focus.id;
+        let action = focus.action;
+        let waiting_for_page = focus.moving_older.is_some();
+        let pressed = key.kind == KeyEventKind::Press;
+        let can_delete = self.can_delete(id);
+        match (action, key.code) {
+            (None, KeyCode::Up | KeyCode::Char('k')) => self.move_message(true),
+            (None, KeyCode::Down | KeyCode::Char('j')) => self.move_message(false),
+            (None, KeyCode::Enter) if pressed && !waiting_for_page => {
+                self.set_message_action(Some(MessageAction::Reply))
+            }
+            (None, KeyCode::Esc) => self.clear_message_focus(),
+            (Some(MessageAction::ConfirmDelete), KeyCode::Esc) => {
+                self.set_message_action(Some(MessageAction::Delete));
+            }
+            (Some(_), KeyCode::Esc) => self.set_message_action(None),
+            (Some(MessageAction::Reply | MessageAction::Delete), KeyCode::Left | KeyCode::Up) => {
+                self.set_message_action(Some(MessageAction::Reply));
+            }
+            (
+                Some(MessageAction::Reply | MessageAction::Delete),
+                KeyCode::Right | KeyCode::Down,
+            ) if can_delete => {
+                self.set_message_action(Some(MessageAction::Delete));
+            }
+            (Some(MessageAction::Reply), KeyCode::Enter) if pressed => self.reply_to_message(id),
+            (Some(MessageAction::Delete), KeyCode::Enter) if pressed && can_delete => {
+                self.set_message_action(Some(MessageAction::ConfirmDelete));
+            }
+            (Some(MessageAction::ConfirmDelete), KeyCode::Char('y')) if pressed && can_delete => {
+                if let Some(room) = self.timeline {
+                    let request = helper
+                        .request(
+                            "delete",
+                            json!({
+                                "chat_id": room, "message_id": id,
+                            }),
+                        )
+                        .await?;
+                    self.delete_request = Some((request, room));
+                    self.clear_message_focus();
                 }
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn set_message_action(&mut self, action: Option<MessageAction>) {
+        if let Some(focus) = &mut self.message_focus {
+            focus.action = action;
+        }
+    }
+
+    fn can_delete(&self, id: i64) -> bool {
+        self.delete_request.is_none()
+            && self
+                .history
+                .messages
+                .get(&id)
+                .is_some_and(|message| message.outgoing && message.deletable)
+    }
+
+    fn reply_to_message(&mut self, id: i64) {
+        let Some(room) = self.current_room() else {
+            return;
+        };
+        let Some(target) = self.history.messages.get(&id) else {
+            return;
+        };
+        let reply = ReplyTarget {
+            message_id: id,
+            preview: self.reply_preview(target, room.kind),
+        };
+        let composer = self.composers.entry(room.id).or_default();
+        if composer.sending.is_none() {
+            composer.reply_to = Some(reply);
+            composer.error = None;
+            self.clear_message_focus();
+        }
+    }
+
+    fn finish_delete(&mut self, reply: &helper::Reply) -> bool {
+        let Some((request, room)) = self.delete_request else {
+            return false;
+        };
+        if reply.id != request {
+            return false;
+        }
+        self.delete_request = None;
+        if let Some(error) = &reply.error
+            && self.rooms.iter().any(|chat| chat.id == room)
+        {
+            self.composers.entry(room).or_default().error = Some(clean(&error.message, 255, false));
+        }
+        true
     }
 
     fn current_room(&self) -> Option<&Conversation> {
@@ -516,6 +630,13 @@ impl Chat {
                 message_ids,
             } if Some(chat_id) == self.timeline => {
                 let loading = self.pending_page().is_some();
+                if self
+                    .message_focus
+                    .as_ref()
+                    .is_some_and(|focus| message_ids.contains(&focus.id))
+                {
+                    self.clear_message_focus();
+                }
                 self.history.delete(message_ids, loading);
             }
             helper::Event::Error { message } => {
@@ -547,6 +668,14 @@ impl Chat {
             self.history.accept_page(request.room, request.page, page);
         } else {
             self.history.error = Some("The helper returned an invalid history page".into());
+        }
+        if let Some(focus) = &mut self.message_focus
+            && let Some(older) = focus.moving_older.take()
+        {
+            let id = focus.id;
+            if let Some(next) = self.adjacent_message(id, older) {
+                self.focus_message(next);
+            }
         }
     }
 
@@ -698,11 +827,6 @@ impl Chat {
             return;
         }
 
-        if self.reply_picker.is_some() {
-            self.draw_reply_picker(frame, conversation, footer);
-            return;
-        }
-
         let room = self
             .timeline
             .and_then(|id| self.rooms.iter().find(|room| room.id == id));
@@ -726,6 +850,7 @@ impl Chat {
         let inner = block.inner(timeline);
         frame.render_widget(block, timeline);
         let loading = self.history.queued.or(self.pending_page());
+        let focused = self.message_focus.as_ref().map(|focus| focus.id);
         if inner.width > 0 && inner.height > 0 {
             let rows = match room {
                 Some(room) if !self.history.messages.is_empty() => {
@@ -779,37 +904,55 @@ impl Chat {
                         }
                         previous_side = side;
                     }
-                    self.history.visible(lines, usize::from(inner.height))
+                    self.history
+                        .visible(lines, usize::from(inner.height), focused)
                 }
                 Some(_) => {
-                    self.history
-                        .visible::<TimelineRow>(Vec::new(), usize::from(inner.height));
-                    vec![TimelineRow::Text(Line::from(if loading.is_some() {
-                        "Loading messages…"
-                    } else {
-                        "No recent messages"
-                    }))]
+                    self.history.visible::<TimelineRow>(
+                        Vec::new(),
+                        usize::from(inner.height),
+                        None,
+                    );
+                    vec![(
+                        LinePosition::default(),
+                        TimelineRow::Text(Line::from(if loading.is_some() {
+                            "Loading messages…"
+                        } else {
+                            "No recent messages"
+                        })),
+                    )]
                 }
                 None if self.rooms.is_empty() && self.status.is_empty() => {
-                    vec![TimelineRow::Text(Line::from("No conversations yet"))]
+                    vec![(
+                        LinePosition::default(),
+                        TimelineRow::Text(Line::from("No conversations yet")),
+                    )]
                 }
                 None => Vec::new(),
             };
             let mut previews = Vec::new();
+            let mut selected_row = None;
             let lines: Vec<_> = rows
                 .into_iter()
                 .enumerate()
-                .map(|(row, item)| match item {
-                    TimelineRow::Text(line) => line,
-                    TimelineRow::Photo {
-                        id,
-                        offset,
-                        outgoing,
-                    } => {
-                        if row == 0 || offset == 0 {
-                            previews.push((id, row as u16, offset, outgoing));
+                .map(|(row, (position, item))| {
+                    let selected = focused == Some(position.message) && position.row != 0;
+                    if selected && selected_row.is_none() {
+                        selected_row = Some(row as u16);
+                    }
+                    match item {
+                        TimelineRow::Text(line) if selected => line.patch_style(Modifier::REVERSED),
+                        TimelineRow::Text(line) => line,
+                        TimelineRow::Photo {
+                            id,
+                            offset,
+                            outgoing,
+                        } => {
+                            if row == 0 || offset == 0 {
+                                previews.push((id, row as u16, offset, outgoing));
+                            }
+                            Line::default()
                         }
-                        Line::default()
                     }
                 })
                 .collect();
@@ -817,14 +960,43 @@ impl Chat {
             for (id, row, offset, outgoing) in previews {
                 photos.draw(frame, inner, id, row, offset, outgoing);
             }
+            if inner.width > photos::MAX_COLUMNS
+                && let Some(row) = selected_row
+                && let Some(message) = focused.and_then(|id| self.history.messages.get(&id))
+            {
+                let (x, symbol) = if message.outgoing {
+                    (inner.x, "▸")
+                } else {
+                    (inner.right() - 1, "◂")
+                };
+                frame.render_widget(
+                    Paragraph::new(Line::styled(symbol, Modifier::BOLD)),
+                    Rect::new(x, inner.y + row, 1, 1),
+                );
+            }
         }
         if composer_height > 0 {
-            composer
-                .unwrap_or(&Composer::default())
-                .draw(frame, input, self.editing);
+            if let Some(focus) = &self.message_focus
+                && let Some(action) = focus.action
+            {
+                self.draw_message_actions(frame, input, focus.id, action);
+            } else {
+                composer.unwrap_or(&Composer::default()).draw(
+                    frame,
+                    input,
+                    self.editing && focused.is_none(),
+                );
+            }
         }
         let send_error = composer.and_then(|composer| composer.error.as_deref());
-        let footer_text = if let Some(error) = send_error {
+        let footer_text = if let Some(focus) = &self.message_focus {
+            match focus.action {
+                Some(MessageAction::ConfirmDelete) => "y Unsend   Esc Cancel",
+                Some(_) => "←/→ Action   Enter Select   Esc Back",
+                None if focus.moving_older.is_some() => "Loading messages…   Esc Write",
+                None => "↑/↓ Select message   Enter Actions   Esc Write",
+            }
+        } else if let Some(error) = send_error {
             error
         } else if !self.status.is_empty() {
             &self.status
@@ -835,48 +1007,56 @@ impl Chat {
         } else if self.history.at_start && !self.editing {
             "Start of available history   PgDn Newer   End Latest"
         } else if self.editing && has_reply {
-            "Enter Send   Ctrl+R Clear reply   PgUp/PgDn Scroll   Esc Chats"
+            "↑ Messages   Enter Send   Ctrl+R Clear reply   PgUp/PgDn Scroll   Esc Chats"
         } else if self.editing {
-            "Enter Send   PgUp/PgDn Scroll   Ctrl+End Latest   Esc Chats"
+            "↑ Messages   Enter Send   PgUp/PgDn Scroll   Ctrl+End Latest   Esc Chats"
         } else {
             BROWSE_CONTROLS
         };
         frame.render_widget(Paragraph::new(footer_text), footer);
     }
 
-    fn draw_reply_picker(&mut self, frame: &mut Frame<'_>, area: Rect, footer: Rect) {
-        let Some(room) = self.current_room() else {
-            return;
-        };
-        let Some(picker) = &self.reply_picker else {
-            return;
-        };
-        let items: Vec<_> = picker
-            .messages
-            .iter()
-            .map(|id| {
-                self.history.messages.get(id).map_or_else(
-                    || "Message no longer available".to_owned(),
-                    |message| self.reply_preview(message, room.kind),
-                )
-            })
-            .collect();
-        let block = Block::bordered().title(" Reply to a message ");
+    fn draw_message_actions(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        id: i64,
+        action: MessageAction,
+    ) {
+        let block = Block::bordered().title(" Message actions ");
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        if items.is_empty() {
-            frame.render_widget(Paragraph::new("No messages available to reply to"), inner);
-        } else if let Some(picker) = &mut self.reply_picker {
-            let list = List::new(items)
-                .highlight_symbol("› ")
-                .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
-            frame.render_stateful_widget(list, inner, &mut picker.selected);
-        }
-        frame.render_widget(
-            Paragraph::new("↑/↓ Select   Enter Reply   Esc Chats"),
-            footer,
-        );
+        let line = if action == MessageAction::ConfirmDelete {
+            Line::from("Unsend this message for everyone?")
+        } else {
+            let highlight = Style::new().add_modifier(Modifier::REVERSED);
+            let mut items = vec![Span::styled(
+                " Reply ",
+                if action == MessageAction::Reply {
+                    highlight
+                } else {
+                    Style::new()
+                },
+            )];
+            if self.can_delete(id) {
+                items.push(Span::raw("  "));
+                items.push(Span::styled(
+                    " Delete ",
+                    if action == MessageAction::Delete {
+                        highlight
+                    } else {
+                        Style::new()
+                    },
+                ));
+            }
+            Line::from(items)
+        };
+        frame.render_widget(Paragraph::new(line), inner);
     }
+}
+
+fn selectable(message: &Message) -> bool {
+    message.id > 0 && message.service.is_none()
 }
 
 fn message_snippet(message: &Message) -> String {
@@ -966,6 +1146,7 @@ mod tests {
             chat_id: 1,
             sender_id: Some(1),
             outgoing: false,
+            deletable: false,
             text: "one two three four".into(),
             entities: Vec::new(),
             link_preview: None,
@@ -1038,6 +1219,7 @@ mod tests {
                 chat_id: 1,
                 sender_id: None,
                 outgoing: true,
+                deletable: true,
                 text: "Keep this draft".into(),
                 entities: Vec::new(),
                 link_preview: None,
@@ -1063,6 +1245,7 @@ mod tests {
         let mut chat = Chat {
             rooms: vec![room],
             timeline: Some(1),
+            editing: true,
             ..Chat::default()
         };
         for id in [11, 12] {
@@ -1072,14 +1255,15 @@ mod tests {
             .unwrap();
             chat.history.insert_live(message);
         }
-        chat.open_reply_picker();
+        chat.focus_visible_message();
         chat.history.insert_live(
             serde_json::from_value(json!({
                 "id": 13, "chat_id": 1, "outgoing": false, "text": "New message"
             }))
             .unwrap(),
         );
-        chat.reply_key(KeyCode::Enter);
+        let id = chat.message_focus.as_ref().unwrap().id;
+        chat.reply_to_message(id);
 
         assert!(chat.editing);
         let target = chat.composers[&1].reply_to.as_ref().unwrap();

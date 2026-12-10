@@ -27,7 +27,7 @@ use crate::{
 };
 
 pub const ROWS: u16 = 6;
-const COLUMNS: u16 = 26;
+pub const MAX_COLUMNS: u16 = 26;
 const CACHE_SIZE: usize = 8;
 const FAILED_LIMIT: usize = 96;
 const FILE_LIMIT: u64 = 20 * 1024 * 1024;
@@ -106,7 +106,7 @@ impl Photos {
         self.visible.push(id);
         if let Some(preview) = self.previews.get_mut(&id) {
             preview.drawn = self.clock;
-            let width = area.width.min(COLUMNS);
+            let width = area.width.min(MAX_COLUMNS);
             if preview
                 .protocol
                 .as_ref()
