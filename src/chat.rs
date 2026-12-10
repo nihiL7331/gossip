@@ -300,14 +300,7 @@ struct Chat {
     editing: bool,
 }
 
-pub fn start(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
-    let fake = mode == Some("--fake");
-    let network = match mode {
-        Some("messenger") => Some(Network::Messenger),
-        Some("instagram") => Some(Network::Instagram),
-        Some("--fake") | None => None,
-        Some(_) => return Err(crate::USAGE.into()),
-    };
+pub fn start(network: Option<Network>, fake: bool) -> Result<(), Box<dyn Error>> {
     let demo = fake.then(tempfile::tempdir).transpose()?;
     let appearance = Appearance::load()?;
     let data = match &demo {
@@ -585,7 +578,7 @@ async fn run(
                         }
                         AccountState::LoggedOut if login_requests.is_empty() &&
                             accounts.iter().all(|state| matches!(state, AccountState::LoggedOut)) => {
-                            chat.status = "Sign in with gossip chat messenger or gossip chat instagram".into();
+                            chat.status = "Sign in with gossip auth messenger or gossip auth instagram".into();
                         }
                         _ => {}
                     }
