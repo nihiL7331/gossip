@@ -11,8 +11,9 @@ use std::{
 
 use crossterm::{
     event::{
-        DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent,
-        KeyEventKind, KeyModifiers,
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
     },
     execute,
     terminal::{Clear, ClearType, EnterAlternateScreen, enable_raw_mode},
@@ -21,7 +22,7 @@ use futures_util::StreamExt;
 use ratatui::{
     DefaultTerminal, Frame,
     backend::CrosstermBackend,
-    layout::{Alignment, Constraint, Layout, Rect},
+    layout::{Alignment, Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, HighlightSpacing, List, ListState, Paragraph},
@@ -169,6 +170,33 @@ enum TimelineRow {
     },
 }
 
+impl TimelineRow {
+    fn hitbox(&self, area: Rect, row: u16, outgoing: bool) -> Rect {
+        let (width, align) = match self {
+            Self::Text(line) => (
+                line.width().min(usize::from(area.width)) as u16,
+                line.alignment.unwrap_or_default(),
+            ),
+            Self::Receipt(_) => return Rect::default(),
+            Self::Image { .. } | Self::SharedPreview { .. } => (
+                area.width.min(photos::CARD_COLUMNS),
+                if outgoing {
+                    Alignment::Right
+                } else {
+                    Alignment::Left
+                },
+            ),
+        };
+        let padding = area.width - width;
+        let offset = match align {
+            Alignment::Left => 0,
+            Alignment::Center => padding / 2,
+            Alignment::Right => padding,
+        };
+        Rect::new(area.x + offset, area.y + row, width, 1)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MessageAction {
     Play,
@@ -191,11 +219,51 @@ struct MessageFocus {
     moving_older: Option<bool>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    Room(i64),
+    Message(i64),
+    Compose,
+    Action(usize),
+}
+
+#[derive(Default)]
+struct Pointer {
+    position: Option<Position>,
+    sidebar: Rect,
+    timeline: Rect,
+    targets: Vec<(Rect, Hit)>,
+}
+
+impl Pointer {
+    fn begin_frame(&mut self) {
+        self.sidebar = Rect::default();
+        self.timeline = Rect::default();
+        self.targets.clear();
+    }
+
+    fn hit(&self) -> Option<Hit> {
+        let position = self.position?;
+        self.targets
+            .iter()
+            .rev()
+            .find(|(area, _)| area.contains(position))
+            .map(|(_, hit)| *hit)
+    }
+}
+
+enum MouseUpdate {
+    Ignore,
+    Redraw,
+    OpenRoom,
+}
+
 #[derive(Default)]
 struct Chat {
     appearance: Appearance,
     settings: Option<Settings>,
     demo: bool,
+    pointer: Pointer,
     reaction_input: String,
     rooms: Vec<Conversation>,
     selected: ListState,
@@ -275,7 +343,7 @@ pub fn start(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
     let result = ratatui::run(|terminal| {
         let shared_media = SharedMedia::new(data.clone());
         let photos = Photos::new(data);
-        execute!(std::io::stdout(), EnableBracketedPaste)?;
+        execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
         let result = runtime.block_on(run(
             terminal,
             &mut helper,
@@ -285,7 +353,11 @@ pub fn start(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
             appearance,
             fake,
         ));
-        let restore = execute!(std::io::stdout(), DisableBracketedPaste);
+        let restore = execute!(
+            std::io::stdout(),
+            DisableMouseCapture,
+            DisableBracketedPaste
+        );
         result.and(restore.map_err(Into::into))
     });
     runtime.block_on(helper.shutdown());
@@ -328,6 +400,7 @@ async fn run(
     terminal.draw(|frame| chat.draw(frame, &mut photos, &mut shared_media, &clipboard))?;
 
     loop {
+        let mut open_room = false;
         let photo_deadline = photos.deadline();
         let media_deadline = shared_media.deadline();
         tokio::select! {
@@ -421,6 +494,24 @@ async fn run(
                                 chat.editing = true;
                             }
                             _ => continue,
+                        }
+                    }
+                }
+                Some(Event::Mouse(mouse)) if shared_media.viewer_open() => {
+                    let code = match mouse.kind {
+                        MouseEventKind::ScrollUp => KeyCode::PageUp,
+                        MouseEventKind::ScrollDown => KeyCode::PageDown,
+                        _ => continue,
+                    };
+                    shared_media.viewer_key(code, chat.terminal_video(), helper).await?;
+                }
+                Some(Event::Mouse(mouse)) => {
+                    match chat.mouse_event(mouse, helper, &mut shared_media).await? {
+                        MouseUpdate::Ignore => continue,
+                        MouseUpdate::Redraw => {}
+                        MouseUpdate::OpenRoom => {
+                            clipboard.cancel();
+                            open_room = true;
                         }
                     }
                 }
@@ -531,7 +622,11 @@ async fn run(
         if let Some(playback) = shared_media.take_playback() {
             // mpv owns the terminal until it exits, including input and graphics.
             drop(keys);
-            execute!(std::io::stdout(), DisableBracketedPaste)?;
+            execute!(
+                std::io::stdout(),
+                DisableMouseCapture,
+                DisableBracketedPaste
+            )?;
             terminal.show_cursor()?;
             ratatui::try_restore()?;
             let result = playback.run().await;
@@ -540,6 +635,7 @@ async fn run(
                 std::io::stdout(),
                 EnterAlternateScreen,
                 EnableBracketedPaste,
+                EnableMouseCapture,
                 Clear(ClearType::All),
             )?;
             *terminal = DefaultTerminal::new(CrosstermBackend::new(std::io::stdout()))?;
@@ -556,6 +652,9 @@ async fn run(
             clipboard.cancel();
             shared_media.close(helper).await?;
             chat.set_timeline(selected);
+        }
+        if open_room {
+            chat.editing = chat.timeline.is_some();
         }
         if let Some(room) = selected
             && chat.history_request.is_none()
@@ -584,6 +683,87 @@ async fn wait_for_deadline(deadline: Option<Instant>) {
 }
 
 impl Chat {
+    async fn mouse_event(
+        &mut self,
+        mouse: MouseEvent,
+        helper: &mut Helper,
+        shared_media: &mut SharedMedia,
+    ) -> io::Result<MouseUpdate> {
+        if self.history_restore.pin.is_some() {
+            return Ok(MouseUpdate::Ignore);
+        }
+        let position = Position::new(mouse.column, mouse.row);
+        let theme_room = self.theme_room();
+        if let Some(settings) = &mut self.settings {
+            return Ok(if settings.mouse(mouse, &mut self.appearance, theme_room) {
+                MouseUpdate::Redraw
+            } else {
+                MouseUpdate::Ignore
+            });
+        }
+        let previous = self.pointer.hit();
+        self.pointer.position = Some(position);
+        let hit = self.pointer.hit();
+        match mouse.kind {
+            MouseEventKind::Moved if previous != hit => return Ok(MouseUpdate::Redraw),
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let older = mouse.kind == MouseEventKind::ScrollUp;
+                if self.pointer.sidebar.contains(position) {
+                    self.select_room(if older { -1 } else { 1 });
+                    return Ok(MouseUpdate::Redraw);
+                }
+                if self.pointer.timeline.contains(position) {
+                    self.clear_message_focus();
+                    self.history
+                        .scroll_lines(older, 3, self.pending_page().is_some());
+                    return Ok(MouseUpdate::Redraw);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => match hit {
+                Some(Hit::Room(id)) => {
+                    if let Some(index) = self.rooms.iter().position(|room| room.id == id) {
+                        self.selected.select(Some(index));
+                        self.clear_message_focus();
+                        return Ok(MouseUpdate::OpenRoom);
+                    }
+                }
+                Some(Hit::Compose) => {
+                    self.clear_message_focus();
+                    return Ok(MouseUpdate::OpenRoom);
+                }
+                Some(Hit::Message(id)) if self.history.messages.contains_key(&id) => {
+                    self.editing = true;
+                    self.focus_message(id);
+                    self.set_message_action(self.message_actions(id).first().copied());
+                    return Ok(MouseUpdate::Redraw);
+                }
+                Some(Hit::Action(index)) => {
+                    if let Some(focus) = &self.message_focus {
+                        let action = if matches!(focus.action, Some(MessageAction::PickReaction(_)))
+                        {
+                            Some(MessageAction::PickReaction(index))
+                        } else {
+                            self.message_actions(focus.id).get(index).copied()
+                        };
+                        if let Some(action) = action {
+                            self.set_message_action(Some(action));
+                            self.message_key(
+                                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                                helper,
+                                shared_media,
+                            )
+                            .await?;
+                        }
+                    }
+                    return Ok(MouseUpdate::Redraw);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Ok(MouseUpdate::Ignore)
+    }
+
     fn selected_room(&self) -> Option<i64> {
         self.selected
             .selected()
@@ -1432,6 +1612,7 @@ impl Chat {
     ) {
         photos.begin_frame();
         shared_media.begin_frame();
+        self.pointer.begin_frame();
         let theme_room = self.theme_room();
         let chrome = self.appearance.chrome(theme_room);
         frame.render_widget(
@@ -1490,22 +1671,40 @@ impl Chat {
             .highlight_spacing(HighlightSpacing::Always)
             .highlight_style(chrome.selection().add_modifier(Modifier::BOLD));
             frame.render_stateful_widget(list, rooms, &mut self.selected);
-            if avatars {
-                let visible_rows = usize::from(rooms.height.saturating_sub(2));
-                for (row, room) in self
-                    .rooms
-                    .iter()
-                    .skip(self.selected.offset())
-                    .take(visible_rows)
-                    .enumerate()
+            self.pointer.sidebar = rooms;
+            let visible_rows = usize::from(rooms.height.saturating_sub(2));
+            for (row, room) in self
+                .rooms
+                .iter()
+                .skip(self.selected.offset())
+                .take(visible_rows)
+                .enumerate()
+            {
+                let area = Rect::new(
+                    rooms.x + 1,
+                    rooms.y + 1 + row as u16,
+                    rooms.width.saturating_sub(2),
+                    1,
+                );
+                self.pointer.targets.push((area, Hit::Room(room.id)));
+                if self
+                    .pointer
+                    .position
+                    .is_some_and(|position| area.contains(position))
+                    && self.selected_room() != Some(room.id)
                 {
-                    if let Some(photo) = room.photo.as_ref().filter(|photo| photo.file_id > 0) {
-                        photos.draw_avatar(
-                            frame,
-                            Rect::new(rooms.x + 3, rooms.y + 1 + row as u16, 2, 1),
-                            photo.file_id,
-                        );
-                    }
+                    frame
+                        .buffer_mut()
+                        .set_style(area, Style::new().bg(chrome.selected));
+                }
+                if avatars
+                    && let Some(photo) = room.photo.as_ref().filter(|photo| photo.file_id > 0)
+                {
+                    photos.draw_avatar(
+                        frame,
+                        Rect::new(rooms.x + 3, rooms.y + 1 + row as u16, 2, 1),
+                        photo.file_id,
+                    );
                 }
             }
         }
@@ -1542,6 +1741,7 @@ impl Chat {
             .title(title);
         let inner = block.inner(timeline);
         frame.render_widget(block, timeline);
+        self.pointer.timeline = timeline;
         let loading = self.history.queued.or(self.pending_page());
         let focused = self.message_focus.as_ref().map(|focus| focus.id);
         let voice = shared_media.voice_progress();
@@ -1686,6 +1886,25 @@ impl Chat {
                 }
                 None => Vec::new(),
             };
+            for (row, (position, item)) in rows.iter().enumerate() {
+                if position.row != 0
+                    && let Some(message) = self
+                        .history
+                        .messages
+                        .get(&position.message)
+                        .filter(|message| selectable(message))
+                {
+                    let area = item.hitbox(inner, row as u16, message.outgoing);
+                    if !area.is_empty() {
+                        self.pointer.targets.push((area, Hit::Message(message.id)));
+                    }
+                }
+            }
+            let hovered = if let Some(Hit::Message(id)) = self.pointer.hit() {
+                Some(id)
+            } else {
+                None
+            };
             let mut previews = Vec::new();
             let mut cards = Vec::new();
             let mut selected_row = None;
@@ -1696,11 +1915,13 @@ impl Chat {
                     let selected = focused == Some(position.message)
                         && position.row != 0
                         && !matches!(item, TimelineRow::Receipt(_));
+                    let hovered = hovered == Some(position.message) && position.row != 0;
                     if selected && selected_row.is_none() {
                         selected_row = Some(row as u16);
                     }
                     match item {
                         TimelineRow::Text(line) if selected => line.patch_style(Modifier::REVERSED),
+                        TimelineRow::Text(line) if hovered => line.patch_style(Modifier::BOLD),
                         TimelineRow::Text(line) | TimelineRow::Receipt(line) => line,
                         TimelineRow::Image {
                             id,
@@ -1709,13 +1930,25 @@ impl Chat {
                             title,
                         } => {
                             if row == 0 || offset == 0 {
-                                previews.push((id, row as u16, offset, outgoing, selected, title));
+                                previews.push((
+                                    id,
+                                    row as u16,
+                                    offset,
+                                    outgoing,
+                                    selected || hovered,
+                                    title,
+                                ));
                             }
                             Line::default()
                         }
                         TimelineRow::SharedPreview { offset } => {
                             if row == 0 || offset == 0 {
-                                cards.push((position.message, row as u16, offset, selected));
+                                cards.push((
+                                    position.message,
+                                    row as u16,
+                                    offset,
+                                    selected || hovered,
+                                ));
                             }
                             Line::default()
                         }
@@ -1798,8 +2031,10 @@ impl Chat {
             } else if let Some(focus) = &self.message_focus
                 && let Some(action) = focus.action
             {
-                self.draw_message_actions(frame, input, focus.id, action, chrome);
+                let targets = self.draw_message_actions(frame, input, focus.id, action, chrome);
+                self.pointer.targets.extend(targets);
             } else {
+                self.pointer.targets.push((input, Hit::Compose));
                 composer.unwrap_or(&Composer::default()).draw(
                     frame,
                     input,
@@ -1886,7 +2121,7 @@ impl Chat {
         id: i64,
         action: MessageAction,
         chrome: Chrome,
-    ) {
+    ) -> Vec<(Rect, Hit)> {
         let title = match action {
             MessageAction::PickReaction(_) => " React ",
             MessageAction::CustomReaction => " Custom reaction ",
@@ -1904,7 +2139,7 @@ impl Chat {
             .add_modifier(Modifier::BOLD);
         if action == MessageAction::CustomReaction {
             frame.render_widget(Paragraph::new(self.reaction_input.as_str()), inner);
-            return;
+            return Vec::new();
         }
         if let MessageAction::PickReaction(index) = action {
             let own = self.own_reaction(id);
@@ -1948,12 +2183,11 @@ impl Chat {
                 };
                 items.push(Span::styled(" Remove ", style));
             }
-            draw_action_items(frame, inner, items, selected);
-            return;
+            return draw_action_items(frame, inner, items, selected, self.pointer.position);
         }
         if action == MessageAction::ConfirmDelete {
             frame.render_widget(Paragraph::new("Unsend this message for everyone?"), inner);
-            return;
+            return Vec::new();
         }
         let actions = self.message_actions(id);
         let selected = actions
@@ -1986,7 +2220,7 @@ impl Chat {
                 )
             })
             .collect();
-        draw_action_items(frame, inner, items, selected);
+        draw_action_items(frame, inner, items, selected, self.pointer.position)
     }
 }
 
@@ -2025,10 +2259,32 @@ fn sidebar_line(name: &str, unread: u64, width: usize, avatar: bool, accent: Col
     ])
 }
 
-fn draw_action_items(frame: &mut Frame<'_>, area: Rect, items: Vec<Span<'_>>, selected: usize) {
+fn draw_action_items(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    mut items: Vec<Span<'_>>,
+    selected: usize,
+    pointer: Option<Position>,
+) -> Vec<(Rect, Hit)> {
+    let mut targets = Vec::new();
     let selected_end: usize = items.iter().take(selected + 1).map(Span::width).sum();
     let offset = selected_end.saturating_sub(usize::from(area.width)) as u16;
+    let mut start = 0;
+    for (index, item) in items.iter_mut().enumerate() {
+        let end = start + item.width() as u16;
+        let left = start.saturating_sub(offset).min(area.width);
+        let right = end.saturating_sub(offset).min(area.width);
+        if right > left && area.height > 0 {
+            let item_area = Rect::new(area.x + left, area.y, right - left, 1);
+            targets.push((item_area, Hit::Action(index)));
+            if pointer.is_some_and(|position| item_area.contains(position)) {
+                item.style = item.style.add_modifier(Modifier::UNDERLINED);
+            }
+        }
+        start = end;
+    }
     frame.render_widget(Paragraph::new(Line::from(items)).scroll((0, offset)), area);
+    targets
 }
 
 fn same_emoji(left: &str, right: &str) -> bool {

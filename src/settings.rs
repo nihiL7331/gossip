@@ -1,7 +1,9 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Position, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, List, ListState, Paragraph},
@@ -83,6 +85,8 @@ pub struct Settings {
     selected: ListState,
     input: Option<String>,
     status: String,
+    list: Rect,
+    pointer: Option<Position>,
 }
 
 impl Settings {
@@ -91,6 +95,8 @@ impl Settings {
             selected: ListState::default().with_selected(Some(0)),
             input: None,
             status: String::new(),
+            list: Rect::default(),
+            pointer: None,
         }
     }
 
@@ -103,6 +109,51 @@ impl Settings {
                 .take(64)
                 .collect();
         }
+    }
+
+    pub fn mouse(
+        &mut self,
+        event: MouseEvent,
+        appearance: &mut Appearance,
+        room: Option<i64>,
+    ) -> bool {
+        let position = Position::new(event.column, event.row);
+        let previous = self.pointer.replace(position);
+        if event.kind == MouseEventKind::Moved {
+            return previous != Some(position)
+                && (self.list.contains(position)
+                    || previous.is_some_and(|point| self.list.contains(point)));
+        }
+        if self.input.is_some() || !self.list.contains(position) {
+            return false;
+        }
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let index = self.selected.offset() + usize::from(position.y - self.list.y);
+                if index >= Field::all(appearance).count() {
+                    return false;
+                }
+                if self.selected.selected() == Some(index) {
+                    self.key(
+                        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                        appearance,
+                        room,
+                    );
+                } else {
+                    self.selected.select(Some(index));
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let key = if event.kind == MouseEventKind::ScrollUp {
+                    KeyCode::Up
+                } else {
+                    KeyCode::Down
+                };
+                self.key(KeyEvent::new(key, KeyModifiers::NONE), appearance, room);
+            }
+            _ => return false,
+        }
+        true
     }
 
     pub fn key(&mut self, key: KeyEvent, appearance: &mut Appearance, room: Option<i64>) -> bool {
@@ -221,6 +272,7 @@ impl Settings {
             Constraint::Length(1),
         ])
         .areas(frame.area());
+        self.list = Block::bordered().inner(list);
         let index = self.selected.selected().unwrap_or_default();
         let chrome = appearance.chrome(room);
         let rows = Field::all(appearance).enumerate().map(|(row, field)| {
@@ -250,6 +302,18 @@ impl Settings {
             list,
             &mut self.selected,
         );
+        if let Some(position) = self
+            .pointer
+            .filter(|&position| self.list.contains(position))
+        {
+            let index = self.selected.offset() + usize::from(position.y - self.list.y);
+            if self.selected.selected() != Some(index) && index < Field::all(appearance).count() {
+                frame.buffer_mut().set_style(
+                    Rect::new(self.list.x, position.y, self.list.width, 1),
+                    Style::new().bg(chrome.selected),
+                );
+            }
+        }
         let palette = appearance.palette(room);
         let sample = Line::from(vec![
             Span::styled(

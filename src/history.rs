@@ -118,6 +118,10 @@ impl History {
     }
 
     pub fn scroll(&mut self, older: bool, loading: bool) {
+        self.scroll_lines(older, self.viewport.step, loading);
+    }
+
+    pub fn scroll_lines(&mut self, older: bool, step: isize, loading: bool) {
         let at_edge = if older {
             self.viewport.at_top
         } else {
@@ -125,11 +129,7 @@ impl History {
         };
         if !at_edge {
             self.at_start = false;
-            self.viewport.scroll = if older {
-                -self.viewport.step
-            } else {
-                self.viewport.step
-            };
+            self.viewport.scroll = if older { -step } else { step };
             return;
         }
         if self.request_more(older, loading) || loading || self.queued.is_some() {
