@@ -158,6 +158,7 @@ impl HistoryRestore {
 
 enum TimelineRow {
     Text(Line<'static>),
+    Bubble(Line<'static>),
     Receipt(Line<'static>),
     Image {
         id: i32,
@@ -173,7 +174,7 @@ enum TimelineRow {
 impl TimelineRow {
     fn hitbox(&self, area: Rect, row: u16, outgoing: bool) -> Rect {
         let (width, align) = match self {
-            Self::Text(line) => (
+            Self::Text(line) | Self::Bubble(line) => (
                 line.width().min(usize::from(area.width)) as u16,
                 line.alignment.unwrap_or_default(),
             ),
@@ -194,6 +195,13 @@ impl TimelineRow {
             Alignment::Right => padding,
         };
         Rect::new(area.x + offset, area.y + row, width, 1)
+    }
+
+    fn highlights(&self) -> bool {
+        matches!(
+            self,
+            Self::Bubble(_) | Self::Image { .. } | Self::SharedPreview { .. }
+        )
     }
 }
 
@@ -1489,9 +1497,12 @@ impl Chat {
         conversation_kind: ConversationKind,
         inline_image: bool,
         show_sender: bool,
-    ) -> Vec<Line<'static>> {
+    ) -> Vec<TimelineRow> {
         if let Some(service) = &message.service {
-            return wrap_lines(&clean(service, 4000, true), width);
+            return wrap_lines(&clean(service, 4000, true), width)
+                .into_iter()
+                .map(TimelineRow::Text)
+                .collect();
         }
         let preview = MediaPreview::from_message(message);
         let text = clean(&message.text, 4000, true);
@@ -1517,10 +1528,10 @@ impl Chat {
         };
         let mut lines = Vec::new();
         if show_sender && !message.outgoing && conversation_kind != ConversationKind::Direct {
-            lines.push(Line::from(Span::styled(
+            lines.push(TimelineRow::Text(Line::from(Span::styled(
                 self.sender_name(message).to_owned(),
                 Modifier::BOLD,
-            )));
+            ))));
         }
 
         if let Some(reply) = &message.reply_to {
@@ -1531,7 +1542,9 @@ impl Chat {
                 } else {
                     Alignment::Left
                 };
-                lines.push(Line::styled(line.into_owned(), Modifier::DIM).alignment(alignment));
+                lines.push(TimelineRow::Text(
+                    Line::styled(line.into_owned(), Modifier::DIM).alignment(alignment),
+                ));
             }
         }
 
@@ -1553,7 +1566,11 @@ impl Chat {
             } else {
                 palette.incoming
             };
-            lines.extend(message_bubble(&body, width, message.outgoing, background));
+            lines.extend(
+                message_bubble(&body, width, message.outgoing, background)
+                    .into_iter()
+                    .map(TimelineRow::Bubble),
+            );
         }
         lines
     }
@@ -1567,6 +1584,24 @@ impl Chat {
                 .and_then(|id| self.users.get(&id))
                 .map_or("Unknown", String::as_str)
         }
+    }
+
+    #[cfg(test)]
+    fn message_text_lines(
+        &self,
+        message: &Message,
+        width: usize,
+        kind: ConversationKind,
+        inline_image: bool,
+        show_sender: bool,
+    ) -> Vec<Line<'static>> {
+        self.message_lines(message, width, kind, inline_image, show_sender)
+            .into_iter()
+            .map(|row| match row {
+                TimelineRow::Text(line) | TimelineRow::Bubble(line) => line,
+                _ => unreachable!("message text contains only headers and bubbles"),
+            })
+            .collect()
     }
 
     fn reply_preview(&self, message: &Message, kind: ConversationKind) -> String {
@@ -1756,7 +1791,10 @@ impl Chat {
                         let side = message.service.is_none().then_some(message.outgoing);
                         if let Some(outgoing) = side
                             && previous_side == side
-                            && (outgoing || room.kind == ConversationKind::Direct)
+                            && (outgoing
+                                || room.kind == ConversationKind::Direct
+                                || message.sender_id.is_some()
+                                    && message.sender_id == previous_sender)
                         {
                             lines.push((
                                 LinePosition {
@@ -1780,13 +1818,13 @@ impl Chat {
                             None
                         };
                         let text_rows = text.len();
-                        lines.extend(text.into_iter().enumerate().map(|(index, line)| {
+                        lines.extend(text.into_iter().enumerate().map(|(index, row)| {
                             (
                                 LinePosition {
                                     message: message.id,
                                     row: index + 1,
                                 },
-                                TimelineRow::Text(line),
+                                row,
                             )
                         }));
                         if let Some((id, title)) = image {
@@ -1842,7 +1880,7 @@ impl Chat {
                         } else {
                             None
                         };
-                        previous_side = if marker.is_some() { None } else { side };
+                        previous_side = side;
                         lines.extend(
                             reaction_lines(message, usize::from(inner.width))
                                 .into_iter()
@@ -1912,17 +1950,19 @@ impl Chat {
                 .into_iter()
                 .enumerate()
                 .map(|(row, (position, item))| {
-                    let selected = focused == Some(position.message)
-                        && position.row != 0
-                        && !matches!(item, TimelineRow::Receipt(_));
+                    let selected = focused == Some(position.message) && item.highlights();
                     let hovered = hovered == Some(position.message) && position.row != 0;
                     if selected && selected_row.is_none() {
                         selected_row = Some(row as u16);
                     }
                     match item {
-                        TimelineRow::Text(line) if selected => line.patch_style(Modifier::REVERSED),
-                        TimelineRow::Text(line) if hovered => line.patch_style(Modifier::BOLD),
-                        TimelineRow::Text(line) | TimelineRow::Receipt(line) => line,
+                        TimelineRow::Bubble(line) if selected => {
+                            line.patch_style(Modifier::REVERSED)
+                        }
+                        TimelineRow::Bubble(line) if hovered => line.patch_style(Modifier::BOLD),
+                        TimelineRow::Text(line)
+                        | TimelineRow::Bubble(line)
+                        | TimelineRow::Receipt(line) => line,
                         TimelineRow::Image {
                             id,
                             offset,
@@ -2460,6 +2500,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selection_highlights_the_body_without_highlighting_sender_or_quote() {
+        let chat = Chat::default();
+        let message = serde_json::from_value(json!({
+            "id": 2, "chat_id": 1, "outgoing": false, "text": "The reply",
+            "reply_to": {"message_id": 1, "text": "The original"}
+        }))
+        .unwrap();
+        let rows = chat.message_lines(&message, 80, ConversationKind::Other, false, true);
+        assert_eq!(
+            rows.iter().map(TimelineRow::highlights).collect::<Vec<_>>(),
+            [false, false, true]
+        );
+    }
+
+    #[test]
     fn outgoing_bubble_has_a_right_aligned_background_across_wrapped_lines() {
         let area = Rect::new(0, 0, 16, 3);
         let mut buffer = Buffer::empty(area);
@@ -2506,8 +2561,14 @@ mod tests {
         let area = Rect::new(0, 0, 16, 3);
         let mut buffer = Buffer::empty(area);
         let width = usize::from(area.width);
-        Paragraph::new(chat.message_lines(&message, width, ConversationKind::Other, false, true))
-            .render(area, &mut buffer);
+        Paragraph::new(chat.message_text_lines(
+            &message,
+            width,
+            ConversationKind::Other,
+            false,
+            true,
+        ))
+        .render(area, &mut buffer);
 
         assert_eq!(buffer[(0, 0)].symbol(), "A");
         assert_eq!(buffer[(0, 0)].bg, Color::Reset);
@@ -2519,13 +2580,25 @@ mod tests {
         assert_eq!(buffer[(area.width - 1, 1)].bg, Color::Reset);
 
         buffer.reset();
-        Paragraph::new(chat.message_lines(&message, width, ConversationKind::Other, false, false))
-            .render(area, &mut buffer);
+        Paragraph::new(chat.message_text_lines(
+            &message,
+            width,
+            ConversationKind::Other,
+            false,
+            false,
+        ))
+        .render(area, &mut buffer);
         assert_eq!(buffer[(0, 0)].bg, INCOMING_BACKGROUND);
 
         buffer.reset();
-        Paragraph::new(chat.message_lines(&message, width, ConversationKind::Direct, false, true))
-            .render(area, &mut buffer);
+        Paragraph::new(chat.message_text_lines(
+            &message,
+            width,
+            ConversationKind::Direct,
+            false,
+            true,
+        ))
+        .render(area, &mut buffer);
         assert_eq!(buffer[(0, 0)].bg, INCOMING_BACKGROUND);
         assert_eq!(buffer[(1, 0)].symbol(), "o");
         assert_eq!(buffer[(0, 2)].bg, Color::Reset);
@@ -2658,7 +2731,7 @@ mod tests {
             "reply_to": {"message_id": 12, "sender_id": 4, "text": "Can you make it?"}
         }))
         .unwrap();
-        let lines = chat.message_lines(&reply, 36, ConversationKind::Direct, false, true);
+        let lines = chat.message_text_lines(&reply, 36, ConversationKind::Direct, false, true);
 
         assert_eq!(lines[0].spans[0].content, "↪ Can you make it?");
         assert_eq!(lines[0].alignment, Some(Alignment::Right));
@@ -2675,13 +2748,13 @@ mod tests {
         .unwrap();
         let mut chat = Chat::default();
         assert!(
-            chat.message_lines(&message, 80, ConversationKind::Direct, false, true)
+            chat.message_text_lines(&message, 80, ConversationKind::Direct, false, true)
                 .is_empty()
         );
         assert_eq!(message_snippet(&message), "Reel");
 
         message.text = format!("{url} This is worth watching");
-        let lines = chat.message_lines(&message, 80, ConversationKind::Direct, false, true);
+        let lines = chat.message_text_lines(&message, 80, ConversationKind::Direct, false, true);
         assert!(
             lines
                 .iter()
@@ -2709,13 +2782,13 @@ mod tests {
         .unwrap();
         let mut chat = Chat::default();
         assert!(
-            chat.message_lines(&message, 80, ConversationKind::Direct, false, true)
+            chat.message_text_lines(&message, 80, ConversationKind::Direct, false, true)
                 .is_empty()
         );
         assert_eq!(message_snippet(&message), "Post");
 
         message.text = format!("Look at the second slide {url}");
-        let lines = chat.message_lines(&message, 80, ConversationKind::Direct, false, true);
+        let lines = chat.message_text_lines(&message, 80, ConversationKind::Direct, false, true);
         assert!(
             lines
                 .iter()
