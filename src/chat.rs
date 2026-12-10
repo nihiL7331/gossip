@@ -933,6 +933,10 @@ impl Chat {
                 self.set_message_action(Some(first))
             }
             (None, KeyCode::Esc) => self.clear_message_focus(),
+            (None, KeyCode::Left) if key.modifiers.is_empty() => {
+                self.clear_message_focus();
+                self.editing = false;
+            }
             (None, KeyCode::Char('s')) => shared_media.stop_voice().await,
             (None, KeyCode::Char('+' | '=')) => shared_media.change_voice_speed(1).await,
             (None, KeyCode::Char('-')) => shared_media.change_voice_speed(-1).await,
@@ -2223,16 +2227,16 @@ impl Chat {
                     "Type or paste one emoji   Enter Apply   Esc Back"
                 }
                 Some(_) => "←/→ Action   Enter Select   Esc Back",
-                None if focus.moving_older.is_some() => "Loading messages…   Esc Write",
+                None if focus.moving_older.is_some() => "Loading messages…   ← Chats   Esc Write",
                 None if self
                     .message_request
                     .is_some_and(|(_, room)| self.timeline == Some(room)) =>
                 {
                     "Updating message…"
                 }
-                None => send_error
-                    .or(shared_media.status())
-                    .unwrap_or("↑/↓ Select message   Enter Actions   1–9 Quick react   Esc Write"),
+                None => send_error.or(shared_media.status()).unwrap_or(
+                    "↑/↓ Messages   Enter Actions   ← Chats   Esc Write   1–9 Quick react",
+                ),
             }
         } else if self.timeline.is_some_and(|room| clipboard.reading(room)) {
             "Reading clipboard…   Esc Chats"
