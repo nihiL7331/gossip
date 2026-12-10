@@ -1,4 +1,5 @@
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     env,
     error::Error,
@@ -1011,6 +1012,7 @@ impl Chat {
                 } else {
                     self.rooms.push(chat);
                 }
+                self.rooms.sort_by_key(|room| Reverse(room.order));
                 self.reselect(selected);
             }
             helper::Event::ChatRemoved { chat_id } => {
@@ -2056,6 +2058,7 @@ mod tests {
             network: Network::Instagram,
             title: "Alice".into(),
             kind: ConversationKind::Direct,
+            order: 0,
             encrypted: false,
             unread: 0,
         };
@@ -2230,6 +2233,34 @@ mod tests {
         assert_eq!(line.to_string(), "━━━━━━────── 0:05/0:10  1.5×");
         let line = voice_progress_line(progress, 15, false);
         assert_eq!(line.to_string(), "0:05/0:10  1.5×");
+    }
+
+    #[test]
+    fn chats_interleave_by_recency_without_changing_the_selected_chat() {
+        let mut chat = Chat::default();
+        let chat_event = |id, network, order| {
+            serde_json::from_value(json!({
+                "event": "chat",
+                "chat": {"id": id, "network": network, "title": "Room", "kind": "dm", "order": order}
+            }))
+            .unwrap()
+        };
+        let room_ids = |chat: &Chat| chat.rooms.iter().map(|room| room.id).collect::<Vec<_>>();
+
+        for (id, network, order) in [
+            (1, "messenger", 40),
+            (2, "messenger", 20),
+            (3, "instagram", 30),
+            (4, "instagram", 10),
+        ] {
+            chat.update(chat_event(id, network, order));
+        }
+        assert_eq!(room_ids(&chat), [1, 3, 2, 4]);
+        chat.selected.select(Some(1));
+
+        chat.update(chat_event(4, "instagram", 50));
+        assert_eq!(room_ids(&chat), [4, 1, 3, 2]);
+        assert_eq!(chat.selected_room(), Some(3));
     }
 
     #[test]

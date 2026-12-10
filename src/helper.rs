@@ -62,6 +62,8 @@ pub struct Conversation {
     pub title: String,
     pub kind: ConversationKind,
     #[serde(default)]
+    pub order: i64,
+    #[serde(default)]
     pub encrypted: bool,
     #[serde(default)]
     pub unread: u64,
