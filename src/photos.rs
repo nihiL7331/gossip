@@ -272,7 +272,7 @@ impl Photos {
         let height = (CARD_ROWS - skipped).min(area.height - row);
         let y = area.y + row;
         let border = if selected {
-            Style::new().fg(Color::Black).bg(Color::Cyan)
+            Style::new().fg(Color::Cyan)
         } else {
             Style::new().fg(Color::DarkGray)
         };

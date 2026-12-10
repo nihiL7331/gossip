@@ -155,6 +155,7 @@ impl HistoryRestore {
 
 enum TimelineRow {
     Text(Line<'static>),
+    Receipt(Line<'static>),
     Image {
         id: i32,
         offset: u16,
@@ -1485,15 +1486,16 @@ impl Chat {
                         lines.extend(
                             reaction_lines(message, usize::from(inner.width))
                                 .into_iter()
-                                .chain(marker)
+                                .map(TimelineRow::Text)
+                                .chain(marker.map(TimelineRow::Receipt))
                                 .enumerate()
-                                .map(|(index, line)| {
+                                .map(|(index, row)| {
                                     (
                                         LinePosition {
                                             message: message.id,
                                             row: reaction_row + index,
                                         },
-                                        TimelineRow::Text(line),
+                                        row,
                                     )
                                 }),
                         );
@@ -1531,13 +1533,15 @@ impl Chat {
                 .into_iter()
                 .enumerate()
                 .map(|(row, (position, item))| {
-                    let selected = focused == Some(position.message) && position.row != 0;
+                    let selected = focused == Some(position.message)
+                        && position.row != 0
+                        && !matches!(item, TimelineRow::Receipt(_));
                     if selected && selected_row.is_none() {
                         selected_row = Some(row as u16);
                     }
                     match item {
                         TimelineRow::Text(line) if selected => line.patch_style(Modifier::REVERSED),
-                        TimelineRow::Text(line) => line,
+                        TimelineRow::Text(line) | TimelineRow::Receipt(line) => line,
                         TimelineRow::Image {
                             id,
                             offset,
