@@ -37,6 +37,10 @@ pub struct Composer {
 }
 
 impl Composer {
+    pub fn at_start(&self) -> bool {
+        self.cursor == 0
+    }
+
     pub fn edit(&mut self, key: KeyEvent) {
         if self.sending.is_some() {
             return;

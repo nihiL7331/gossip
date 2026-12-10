@@ -462,7 +462,8 @@ async fn run(
                         let composer = chat.composers.entry(room).or_default();
                         let pressed = key.kind == KeyEventKind::Press;
                         match key.code {
-                            KeyCode::Esc => {
+                            KeyCode::Esc | KeyCode::Left
+                                if key.code == KeyCode::Esc || (key.modifiers.is_empty() && composer.at_start()) => {
                                 clipboard.cancel();
                                 chat.editing = false;
                             }
@@ -2185,7 +2186,7 @@ impl Chat {
         } else if self.editing && has_reply {
             "↑ Messages   Enter Send   Ctrl+V Paste   Ctrl+R Clear reply   Esc Chats"
         } else if self.editing {
-            "↑ Messages   Enter Send   Ctrl+V Paste   PgUp/PgDn Scroll   Esc Chats"
+            "↑ Messages   Enter Send   Ctrl+V Paste   ← at start / Esc Chats"
         } else if restore.request.is_some() {
             "Checking Messenger PIN…"
         } else if restore_offered {
