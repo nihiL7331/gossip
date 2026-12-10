@@ -27,7 +27,7 @@ use crate::helper::{DownloadedFile, Helper, Media, Message, Reply, local_file};
 
 pub const CARD_ROWS: u16 = 8;
 pub const CARD_COLUMNS: u16 = 18;
-const CACHE_SIZE: usize = 8;
+const CACHE_SIZE: usize = 24;
 const FAILED_LIMIT: usize = 96;
 const FILE_LIMIT: u64 = 20 * 1024 * 1024;
 const PREVIEW_EDGE: u32 = 512;
@@ -158,6 +158,19 @@ impl Photos {
 
     pub fn supports_images(&self) -> bool {
         self.picker.is_some()
+    }
+
+    pub fn draw_avatar(&mut self, frame: &mut Frame<'_>, area: Rect, id: i32) {
+        self.draw_image(
+            frame,
+            area,
+            id,
+            area.as_size(),
+            ImagePlacement::Inline {
+                top: 0,
+                alignment: Alignment::Center,
+            },
+        );
     }
 
     pub fn post_file_id(media: &Media) -> Option<i32> {

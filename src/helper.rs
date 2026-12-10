@@ -61,6 +61,7 @@ pub struct Conversation {
     pub network: Network,
     pub title: String,
     pub kind: ConversationKind,
+    pub photo: Option<Thumbnail>,
     #[serde(default)]
     pub order: i64,
     #[serde(default)]

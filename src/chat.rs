@@ -24,7 +24,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, List, ListState, Paragraph},
+    widgets::{Block, HighlightSpacing, List, ListState, Paragraph},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -1341,13 +1341,18 @@ impl Chat {
             let [rooms, conversation] =
                 Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)])
                     .areas(content);
+            let avatars = photos.supports_images() && rooms.width >= 18;
             let list = List::new(self.rooms.iter().map(|room| {
                 let network = match room.network {
                     Network::Messenger => "FB",
                     Network::Instagram => "IG",
                     Network::Other => "",
                 };
-                let mut spans = vec![Span::raw(format!("[{network}] "))];
+                let mut spans = Vec::new();
+                if avatars {
+                    spans.push(Span::raw("   "));
+                }
+                spans.push(Span::raw(format!("[{network}] ")));
                 if room.unread > 0 {
                     spans.push(Span::styled(
                         format!("{} · ", room.unread),
@@ -1359,8 +1364,27 @@ impl Chat {
             }))
             .block(Block::bordered().title(Line::styled(" Chats ", Modifier::BOLD)))
             .highlight_symbol("› ")
+            .highlight_spacing(HighlightSpacing::Always)
             .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
             frame.render_stateful_widget(list, rooms, &mut self.selected);
+            if avatars {
+                let visible_rows = usize::from(rooms.height.saturating_sub(2));
+                for (row, room) in self
+                    .rooms
+                    .iter()
+                    .skip(self.selected.offset())
+                    .take(visible_rows)
+                    .enumerate()
+                {
+                    if let Some(photo) = room.photo.as_ref().filter(|photo| photo.file_id > 0) {
+                        photos.draw_avatar(
+                            frame,
+                            Rect::new(rooms.x + 3, rooms.y + 1 + row as u16, 2, 1),
+                            photo.file_id,
+                        );
+                    }
+                }
+            }
             conversation
         };
 
@@ -2087,6 +2111,7 @@ mod tests {
             network: Network::Instagram,
             title: "Alice".into(),
             kind: ConversationKind::Direct,
+            photo: None,
             order: 0,
             encrypted: false,
             unread: 0,
