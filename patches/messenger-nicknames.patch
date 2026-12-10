@@ -1,0 +1,40 @@
+diff --git a/helper/internal/messenger/chats.go b/helper/internal/messenger/chats.go
+index 04aacdc..c905999 100644
+--- a/helper/internal/messenger/chats.go
++++ b/helper/internal/messenger/chats.go
+@@ -368,6 +368,7 @@ func (m *Messenger) chatObject(c *chat) proto.Chat {
+ 	if c.kind == proto.DM {
+ 		p := m.person(c.other)
+ 		out.UserID = p.id
++		out.Nickname = c.nicknames[c.other]
+ 		if p.avatar != "" {
+ 			out.Photo = m.picture(p.avatar)
+ 		}
+diff --git a/helper/internal/messenger/tables.go b/helper/internal/messenger/tables.go
+index 187a2fb..801827a 100644
+--- a/helper/internal/messenger/tables.go
++++ b/helper/internal/messenger/tables.go
+@@ -435,6 +435,11 @@ func (m *Messenger) mapHybrid(fbKey, waKey int64, t table.ThreadType) *chat {
+ 			if nc.picture == "" {
+ 				nc.picture = old.picture
+ 			}
++			for id, nickname := range old.nicknames {
++				if nc.nicknames[id] == "" {
++					nc.nicknames[id] = nickname
++				}
++			}
+ 			if len(nc.members) == 0 {
+ 				nc.members = old.members
+ 			}
+diff --git a/helper/internal/proto/proto.go b/helper/internal/proto/proto.go
+index d281024..66c0ebd 100644
+--- a/helper/internal/proto/proto.go
++++ b/helper/internal/proto/proto.go
+@@ -123,6 +123,7 @@ type Chat struct {
+ 	ReadOutbox          int64    `json:"read_outbox"`
+ 	LastMessage         *Message `json:"last_message,omitempty"`
+ 	OutgoingBubbleColor int64    `json:"outgoing_bubble_color,omitempty"`
++	Nickname            string   `json:"nickname,omitempty"`
+ }
+
+ // User is a person, yourself included.

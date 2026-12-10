@@ -16,6 +16,7 @@ git -C "$build_dir/source" fetch -q --depth=1 https://github.com/erictran308/tui
 git -C "$build_dir/source" checkout -q --detach FETCH_HEAD
 git -C "$build_dir/source" apply "$repo_dir/patches/messenger-bubble-colors.patch"
 git -C "$build_dir/source" apply "$repo_dir/patches/messenger-stickers.patch"
+git -C "$build_dir/source" apply "$repo_dir/patches/messenger-nicknames.patch"
 
 # Meta removed the encrypted device identity lookup used by Tuimeta's original pin.
 # Apply the upstream fix to that pin so the rest of the helper keeps its existing APIs.

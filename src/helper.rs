@@ -61,6 +61,8 @@ pub struct Conversation {
     pub network: Network,
     pub title: String,
     pub kind: ConversationKind,
+    pub user_id: Option<i64>,
+    pub nickname: Option<String>,
     pub photo: Option<Thumbnail>,
     pub outgoing_bubble_color: Option<i64>,
     #[serde(default)]
@@ -257,6 +259,7 @@ pub enum Event {
 pub struct User {
     pub id: i64,
     pub name: String,
+    pub username: Option<String>,
 }
 
 #[derive(Deserialize)]

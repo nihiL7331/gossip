@@ -29,6 +29,7 @@ use ratatui::{
 use serde::Deserialize;
 use serde_json::json;
 use tokio::time::Instant;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     appearance::{Appearance, DEFAULT_REACTIONS, bubble_foreground, rgb_color, valid_reaction},
@@ -200,6 +201,7 @@ struct Chat {
     history: History,
     history_restore: HistoryRestore,
     users: HashMap<i64, String>,
+    usernames: HashMap<i64, String>,
     history_request: Option<HistoryRequest>,
     status: String,
     composers: HashMap<i64, Composer>,
@@ -1094,6 +1096,7 @@ impl Chat {
             helper::Event::Chat { mut chat } if chat.network != Network::Other => {
                 let selected = self.selected_room();
                 chat.title = clean(&chat.title, 255, false);
+                chat.nickname = chat.nickname.as_deref().map(|name| clean(name, 255, false));
                 if let Some(room) = self.rooms.iter_mut().find(|room| room.id == chat.id) {
                     chat.read_outbox = chat.read_outbox.max(room.read_outbox);
                     *room = chat;
@@ -1128,13 +1131,17 @@ impl Chat {
             }
             helper::Event::User { user } => {
                 self.users.insert(user.id, clean(&user.name, 255, false));
-                return self.history.messages.values().any(|message| {
-                    message.sender_id == Some(user.id)
-                        || message
-                            .reply_to
-                            .as_ref()
-                            .is_some_and(|reply| reply.sender_id == Some(user.id))
-                });
+                if let Some(username) = user.username.filter(|name| !name.trim().is_empty()) {
+                    self.usernames.insert(user.id, clean(&username, 255, false));
+                }
+                return self.rooms.iter().any(|room| room.user_id == Some(user.id))
+                    || self.history.messages.values().any(|message| {
+                        message.sender_id == Some(user.id)
+                            || message
+                                .reply_to
+                                .as_ref()
+                                .is_some_and(|reply| reply.sender_id == Some(user.id))
+                    });
             }
             helper::Event::Message { message }
                 if message.state == MessageState::Sent
@@ -1299,6 +1306,7 @@ impl Chat {
         width: usize,
         conversation_kind: ConversationKind,
         inline_image: bool,
+        show_sender: bool,
     ) -> Vec<Line<'static>> {
         if let Some(service) = &message.service {
             return wrap_lines(&clean(service, 4000, true), width);
@@ -1326,7 +1334,7 @@ impl Chat {
             None => text,
         };
         let mut lines = Vec::new();
-        if !message.outgoing && conversation_kind != ConversationKind::Direct {
+        if show_sender && !message.outgoing && conversation_kind != ConversationKind::Direct {
             lines.push(Line::from(Span::styled(
                 self.sender_name(message).to_owned(),
                 Modifier::BOLD,
@@ -1439,32 +1447,27 @@ impl Chat {
         let outline = self.appearance.palette(theme_room).outline;
         let [content, footer] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
-        let conversation = if self.editing {
-            content
-        } else {
-            let [rooms, conversation] =
-                Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)])
-                    .areas(content);
+        let [rooms, conversation] =
+            Layout::horizontal([Constraint::Percentage(28), Constraint::Percentage(72)])
+                .areas(content);
+        {
             let avatars = photos.supports_images() && rooms.width >= 18;
             let list = List::new(self.rooms.iter().map(|room| {
-                let network = match room.network {
-                    Network::Messenger => "FB",
-                    Network::Instagram => "IG",
-                    Network::Other => "",
-                };
-                let mut spans = Vec::new();
-                if avatars {
-                    spans.push(Span::raw("   "));
-                }
-                spans.push(Span::raw(format!("[{network}] ")));
-                if room.unread > 0 {
-                    spans.push(Span::styled(
-                        format!("{} · ", room.unread),
-                        Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                    ));
-                }
-                spans.push(Span::raw(room.title.as_str()));
-                Line::from(spans)
+                let name = room
+                    .nickname
+                    .as_deref()
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| {
+                        room.user_id
+                            .and_then(|id| self.usernames.get(&id).map(String::as_str))
+                    })
+                    .unwrap_or(&room.title);
+                sidebar_line(
+                    name,
+                    room.unread,
+                    usize::from(rooms.width.saturating_sub(4)),
+                    avatars,
+                )
             }))
             .block(Block::bordered().title(Line::styled(" Chats ", Modifier::BOLD)))
             .highlight_symbol("› ")
@@ -1489,8 +1492,7 @@ impl Chat {
                     }
                 }
             }
-            conversation
-        };
+        }
 
         let room = self
             .timeline
@@ -1526,6 +1528,7 @@ impl Chat {
                 Some(room) if !self.history.messages.is_empty() => {
                     let mut lines = Vec::new();
                     let mut previous_side = None;
+                    let mut previous_sender = None;
                     let (sent, read) = self.history.delivery_markers(room.read_outbox);
                     for message in self.history.messages.values() {
                         let side = message.service.is_none().then_some(message.outgoing);
@@ -1547,7 +1550,13 @@ impl Chat {
                             usize::from(inner.width),
                             room.kind,
                             image.is_some(),
+                            message.sender_id.is_none() || message.sender_id != previous_sender,
                         );
+                        previous_sender = if side == Some(false) {
+                            message.sender_id
+                        } else {
+                            None
+                        };
                         let text_rows = text.len();
                         lines.extend(text.into_iter().enumerate().map(|(index, line)| {
                             (
@@ -1944,6 +1953,41 @@ impl Chat {
     }
 }
 
+fn sidebar_line(name: &str, unread: u64, width: usize, avatar: bool) -> Line<'_> {
+    let prefix = if avatar { "   " } else { "" };
+    let count = if unread == 0 {
+        String::new()
+    } else {
+        unread.to_string()
+    };
+    let count = if count.len() > width.saturating_sub(prefix.len()) {
+        ""
+    } else {
+        count.as_str()
+    };
+    let available = width.saturating_sub(prefix.len() + count.len());
+    let name_width = available.saturating_sub(usize::from(!count.is_empty()));
+    let mut used = 0;
+    let mut end = 0;
+    for (index, grapheme) in name.grapheme_indices(true) {
+        let next = used + Span::raw(grapheme).width();
+        if next > name_width {
+            break;
+        }
+        used = next;
+        end = index + grapheme.len();
+    }
+    Line::from(vec![
+        Span::raw(prefix),
+        Span::raw(&name[..end]),
+        Span::raw(" ".repeat(available - used)),
+        Span::styled(
+            count.to_owned(),
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ),
+    ])
+}
+
 fn draw_action_items(frame: &mut Frame<'_>, area: Rect, items: Vec<Span<'_>>, selected: usize) {
     let selected_end: usize = items.iter().take(selected + 1).map(Span::width).sum();
     let offset = selected_end.saturating_sub(usize::from(area.width)) as u16;
@@ -2169,7 +2213,7 @@ mod tests {
         let area = Rect::new(0, 0, 16, 3);
         let mut buffer = Buffer::empty(area);
         let width = usize::from(area.width);
-        Paragraph::new(chat.message_lines(&message, width, ConversationKind::Other, false))
+        Paragraph::new(chat.message_lines(&message, width, ConversationKind::Other, false, true))
             .render(area, &mut buffer);
 
         assert_eq!(buffer[(0, 0)].symbol(), "A");
@@ -2182,11 +2226,26 @@ mod tests {
         assert_eq!(buffer[(area.width - 1, 1)].bg, Color::Reset);
 
         buffer.reset();
-        Paragraph::new(chat.message_lines(&message, width, ConversationKind::Direct, false))
+        Paragraph::new(chat.message_lines(&message, width, ConversationKind::Other, false, false))
+            .render(area, &mut buffer);
+        assert_eq!(buffer[(0, 0)].bg, INCOMING_BACKGROUND);
+
+        buffer.reset();
+        Paragraph::new(chat.message_lines(&message, width, ConversationKind::Direct, false, true))
             .render(area, &mut buffer);
         assert_eq!(buffer[(0, 0)].bg, INCOMING_BACKGROUND);
         assert_eq!(buffer[(1, 0)].symbol(), "o");
         assert_eq!(buffer[(0, 2)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn sidebar_reserves_the_right_edge_for_unread_counts() {
+        let area = Rect::new(0, 0, 12, 1);
+        let mut buffer = Buffer::empty(area);
+        Paragraph::new(sidebar_line("かな 👋 longer name", 27, 12, true)).render(area, &mut buffer);
+        assert_eq!(buffer[(3, 0)].symbol(), "か");
+        assert_eq!(buffer[(10, 0)].symbol(), "2");
+        assert_eq!(buffer[(11, 0)].symbol(), "7");
     }
 
     #[test]
@@ -2253,6 +2312,8 @@ mod tests {
             network: Network::Instagram,
             title: "Alice".into(),
             kind: ConversationKind::Direct,
+            user_id: None,
+            nickname: None,
             photo: None,
             outgoing_bubble_color: None,
             order: 0,
@@ -2297,7 +2358,7 @@ mod tests {
             "reply_to": {"message_id": 12, "sender_id": 4, "text": "Can you make it?"}
         }))
         .unwrap();
-        let lines = chat.message_lines(&reply, 36, ConversationKind::Direct, false);
+        let lines = chat.message_lines(&reply, 36, ConversationKind::Direct, false, true);
 
         assert_eq!(lines[0].spans[0].content, "↪ Can you make it?");
         assert_eq!(lines[0].alignment, Some(Alignment::Right));
@@ -2314,13 +2375,13 @@ mod tests {
         .unwrap();
         let mut chat = Chat::default();
         assert!(
-            chat.message_lines(&message, 80, ConversationKind::Direct, false)
+            chat.message_lines(&message, 80, ConversationKind::Direct, false, true)
                 .is_empty()
         );
         assert_eq!(message_snippet(&message), "Reel");
 
         message.text = format!("{url} This is worth watching");
-        let lines = chat.message_lines(&message, 80, ConversationKind::Direct, false);
+        let lines = chat.message_lines(&message, 80, ConversationKind::Direct, false, true);
         assert!(
             lines
                 .iter()
@@ -2348,13 +2409,13 @@ mod tests {
         .unwrap();
         let mut chat = Chat::default();
         assert!(
-            chat.message_lines(&message, 80, ConversationKind::Direct, false)
+            chat.message_lines(&message, 80, ConversationKind::Direct, false, true)
                 .is_empty()
         );
         assert_eq!(message_snippet(&message), "Post");
 
         message.text = format!("Look at the second slide {url}");
-        let lines = chat.message_lines(&message, 80, ConversationKind::Direct, false);
+        let lines = chat.message_lines(&message, 80, ConversationKind::Direct, false, true);
         assert!(
             lines
                 .iter()
