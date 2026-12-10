@@ -1343,6 +1343,18 @@ impl Chat {
                 if message.state == MessageState::Sent
                     && Some(message.chat_id) == self.timeline =>
             {
+                if self.history.is_new_incoming(&message)
+                    && (self.message_focus.is_none() || self.history.is_scrolled_up())
+                {
+                    self.clear_message_focus();
+                    if matches!(self.pending_page(), Some(Page::Before(_) | Page::After(_))) {
+                        self.history_request = None;
+                    }
+                    if matches!(self.history.queued, Some(Page::Before(_) | Page::After(_))) {
+                        self.history.queued = None;
+                    }
+                    self.history.jump_to_latest(false);
+                }
                 return self.history.insert_live(message);
             }
             helper::Event::MessageFailed {
@@ -2590,6 +2602,8 @@ mod tests {
             chat_id: 1,
             sender_id: Some(1),
             outgoing: false,
+            edited: false,
+            history: false,
             deletable: false,
             text: "one two three four".into(),
             entities: Vec::new(),
@@ -2705,6 +2719,8 @@ mod tests {
                 chat_id: 1,
                 sender_id: None,
                 outgoing: true,
+                edited: false,
+                history: false,
                 deletable: true,
                 text: "Keep this draft".into(),
                 entities: Vec::new(),
@@ -2719,6 +2735,65 @@ mod tests {
         ));
         assert!(!chat.composers.contains_key(&1));
         assert_eq!(chat.history.messages[&42].text, "Keep this draft");
+    }
+
+    #[test]
+    fn new_incoming_messages_jump_to_the_bottom_while_updates_leave_the_view_alone() {
+        let mut chat = Chat {
+            timeline: Some(1),
+            editing: true,
+            ..Chat::default()
+        };
+        let event = |id, history, edited| {
+            serde_json::from_value::<helper::Event>(json!({
+                "event": "message", "message": {
+                    "id": id, "chat_id": 1, "outgoing": false, "text": "Message",
+                    "history": history, "edited": edited,
+                }
+            }))
+            .unwrap()
+        };
+        let last_visible = |chat: &mut Chat| {
+            let rows = chat
+                .history
+                .messages
+                .keys()
+                .map(|&message| (LinePosition { message, row: 1 }, ()))
+                .collect();
+            chat.history
+                .visible(rows, 3, None)
+                .last()
+                .unwrap()
+                .0
+                .message
+        };
+        chat.history.queued = None;
+        for id in 1..=12 {
+            chat.update(event(id, false, false));
+        }
+        assert_eq!(last_visible(&mut chat), 12);
+        chat.history.scroll(true, false);
+        assert_eq!(last_visible(&mut chat), 10);
+        chat.update(event(12, false, true));
+        chat.update(event(12, false, false));
+        chat.update(event(4, true, false));
+        assert_eq!(last_visible(&mut chat), 10);
+
+        chat.composers
+            .entry(1)
+            .or_default()
+            .paste("Keep this draft");
+        chat.focus_message(10);
+        chat.history_request = Some(HistoryRequest {
+            id: 1,
+            room: 1,
+            page: Page::Before(1),
+        });
+        chat.update(event(13, false, false));
+        assert_eq!(last_visible(&mut chat), 13);
+        assert!(chat.history_request.is_none());
+        assert!(chat.message_focus.is_none());
+        assert_eq!(chat.composers[&1].message(), Some("Keep this draft"));
     }
 
     #[test]

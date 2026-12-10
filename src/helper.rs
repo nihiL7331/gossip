@@ -103,6 +103,10 @@ pub struct Message {
     pub sender_id: Option<i64>,
     pub outgoing: bool,
     #[serde(default)]
+    pub edited: bool,
+    #[serde(default)]
+    pub history: bool,
+    #[serde(default)]
     pub deletable: bool,
     #[serde(default)]
     pub text: String,

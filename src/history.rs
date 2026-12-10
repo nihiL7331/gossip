@@ -71,6 +71,7 @@ pub struct History {
     pub at_start: bool,
     has_older: bool,
     has_newer: bool,
+    newest_seen: i64,
     viewport: Viewport,
     deleted: HashSet<i64>,
 }
@@ -84,6 +85,7 @@ impl Default for History {
             at_start: false,
             has_older: false,
             has_newer: false,
+            newest_seen: 0,
             viewport: Viewport::default(),
             deleted: HashSet::new(),
         }
@@ -177,6 +179,10 @@ impl History {
         self.viewport.last_visible.map(|position| position.message)
     }
 
+    pub fn is_scrolled_up(&self) -> bool {
+        self.has_newer || (self.viewport.first_visible.is_some() && !self.viewport.at_bottom)
+    }
+
     pub fn stop_focusing_message(&mut self) {
         if self.viewport.at_bottom && !self.has_newer {
             self.viewport.anchor = None;
@@ -185,7 +191,10 @@ impl History {
 
     pub fn jump_to_latest(&mut self, paging: bool) {
         if self.has_newer || paging || (self.messages.is_empty() && self.error.is_some()) {
-            *self = Self::default();
+            *self = Self {
+                newest_seen: self.newest_seen,
+                ..Self::default()
+            };
         } else {
             self.viewport = Viewport::default();
             self.at_start = false;
@@ -225,6 +234,7 @@ impl History {
                 && message.state == MessageState::Sent
                 && !self.deleted.contains(&message.id)
             {
+                self.newest_seen = self.newest_seen.max(message.id);
                 self.messages.entry(message.id).or_insert(message);
             }
         }
@@ -245,6 +255,7 @@ impl History {
     }
 
     pub fn insert_live(&mut self, message: Message) -> bool {
+        self.newest_seen = self.newest_seen.max(message.id);
         let first = self.messages.first_key_value().map(|(&id, _)| id);
         let last = self.messages.last_key_value().map(|(&id, _)| id);
         if (self.has_older && first.is_some_and(|id| message.id < id))
@@ -260,6 +271,14 @@ impl History {
                 .is_some_and(|position| Some(position.message) == first);
         self.trim(reading_oldest);
         true
+    }
+
+    pub fn is_new_incoming(&self, message: &Message) -> bool {
+        !message.outgoing
+            && !message.history
+            && !message.edited
+            && message.service.is_none()
+            && message.id > self.newest_seen
     }
 
     pub fn delete(&mut self, ids: Vec<i64>, loading: bool) {
@@ -367,6 +386,8 @@ mod tests {
                     chat_id: 1,
                     sender_id: None,
                     outgoing: false,
+                    edited: false,
+                    history: false,
                     deletable: false,
                     text: id.to_string(),
                     entities: Vec::new(),
