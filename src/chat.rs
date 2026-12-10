@@ -35,11 +35,10 @@ use crate::{
     },
     history::{History, LinePosition, Page},
     photos::{self, Photos},
-    reels::Reels,
+    reels::{Clip, Reels},
 };
 
-const BROWSE_CONTROLS: &str =
-    "↑/↓ Chats   Enter Write   PgUp/PgDn Scroll   v Reels   End Latest   q Quit";
+const BROWSE_CONTROLS: &str = "↑/↓ Chats   Enter Write   PgUp/PgDn Scroll   End Latest   q Quit";
 const OUTGOING_BACKGROUND: Color = Color::Rgb(26, 91, 83);
 const INCOMING_BACKGROUND: Color = Color::Rgb(49, 56, 69);
 const REACTION_EMOJI: [&str; 8] = ["👍", "❤️", "😂", "😮", "😢", "😡", "😍", "🔥"];
@@ -62,10 +61,15 @@ enum TimelineRow {
         offset: u16,
         outgoing: bool,
     },
+    Clip {
+        offset: u16,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MessageAction {
+    Play,
+    OpenInstagram,
     Reply,
     React,
     Delete,
@@ -205,15 +209,8 @@ async fn run(
                     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
                         return Ok(());
                     }
-                    if reels.is_open() {
-                        if key.code == KeyCode::Char('q') {
-                            return Ok(());
-                        }
-                        if key.kind == KeyEventKind::Press || key.code != KeyCode::Enter {
-                            reels.key(key.code, helper).await?;
-                        }
-                    } else if chat.message_focus.is_some() {
-                        chat.message_key(key, helper).await?;
+                    if chat.message_focus.is_some() {
+                        chat.message_key(key, helper, &mut reels).await?;
                     } else if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
                         chat.history.scroll(key.code == KeyCode::PageUp, chat.history_request.is_some());
                     } else if key.code == KeyCode::End
@@ -240,9 +237,6 @@ async fn run(
                     } else {
                         match key.code {
                             KeyCode::Char('q') => return Ok(()),
-                            KeyCode::Char('v') if key.kind == KeyEventKind::Press && chat.timeline.is_some() => {
-                                reels.open(chat.history.messages.values().rev());
-                            }
                             KeyCode::Up | KeyCode::Char('k') => chat.select_room(-1),
                             KeyCode::Down | KeyCode::Char('j') => chat.select_room(1),
                             KeyCode::Enter | KeyCode::Right | KeyCode::Char('i')
@@ -276,6 +270,9 @@ async fn run(
                     };
                     let was_ready = matches!(accounts[index], AccountState::Ready);
                     accounts[index] = state;
+                    if network == Network::Instagram {
+                        reels.set_instagram_ready(matches!(state, AccountState::Ready));
+                    }
                     match state {
                         AccountState::Ready if !was_ready => {
                             room_requests[index] = Some(helper.request("load_chats", json!({
@@ -328,9 +325,7 @@ async fn run(
 
         let selected = chat.selected_room();
         if selected != chat.timeline {
-            if reels.is_open() {
-                reels.close(helper).await?;
-            }
+            reels.close(helper).await?;
             chat.set_timeline(selected);
         }
         if let Some(room) = selected
@@ -343,6 +338,7 @@ async fn run(
         }
         terminal.draw(|frame| chat.draw(frame, &mut photos, &mut reels))?;
         photos.request_visible(helper).await?;
+        reels.request_visible(helper).await?;
     }
 }
 
@@ -444,7 +440,12 @@ impl Chat {
         }
     }
 
-    async fn message_key(&mut self, key: KeyEvent, helper: &mut Helper) -> io::Result<()> {
+    async fn message_key(
+        &mut self,
+        key: KeyEvent,
+        helper: &mut Helper,
+        reels: &mut Reels,
+    ) -> io::Result<()> {
         let Some(focus) = &self.message_focus else {
             return Ok(());
         };
@@ -458,7 +459,8 @@ impl Chat {
             (None, KeyCode::Up | KeyCode::Char('k')) => self.move_message(true),
             (None, KeyCode::Down | KeyCode::Char('j')) => self.move_message(false),
             (None, KeyCode::Enter) if pressed && !waiting_for_page => {
-                self.set_message_action(Some(MessageAction::Reply))
+                let first = self.message_actions(id)[0];
+                self.set_message_action(Some(first))
             }
             (None, KeyCode::Esc) => self.clear_message_focus(),
             (Some(MessageAction::ConfirmDelete), KeyCode::Esc) => {
@@ -483,7 +485,11 @@ impl Chat {
             }
             (
                 Some(
-                    action @ (MessageAction::Reply | MessageAction::React | MessageAction::Delete),
+                    action @ (MessageAction::Play
+                    | MessageAction::OpenInstagram
+                    | MessageAction::Reply
+                    | MessageAction::React
+                    | MessageAction::Delete),
                 ),
                 KeyCode::Left | KeyCode::Up | KeyCode::Right | KeyCode::Down,
             ) => {
@@ -498,6 +504,18 @@ impl Chat {
                     (current + 1).min(actions.len() - 1)
                 };
                 self.set_message_action(Some(actions[next]));
+            }
+            (Some(MessageAction::Play | MessageAction::OpenInstagram), KeyCode::Enter)
+                if pressed =>
+            {
+                if let Some(clip) = self.history.messages.get(&id).and_then(Clip::from_message) {
+                    if action == Some(MessageAction::Play) {
+                        reels.open(clip, helper).await?;
+                    } else {
+                        reels.open_browser(clip);
+                    }
+                }
+                self.set_message_action(None);
             }
             (Some(MessageAction::Reply), KeyCode::Enter) if pressed => self.reply_to_message(id),
             (Some(MessageAction::React), KeyCode::Enter) if pressed && can_react => {
@@ -573,12 +591,24 @@ impl Chat {
     }
 
     fn message_actions(&self, id: i64) -> Vec<MessageAction> {
-        let mut actions = vec![MessageAction::Reply];
+        let clip = self.history.messages.get(&id).and_then(Clip::from_message);
+        let mut actions = Vec::new();
+        if let Some(clip) = clip {
+            actions.push(if clip.can_play() {
+                MessageAction::Play
+            } else {
+                MessageAction::OpenInstagram
+            });
+        }
+        actions.push(MessageAction::Reply);
         if self.can_react(id) {
             actions.push(MessageAction::React);
         }
         if self.can_delete(id) {
             actions.push(MessageAction::Delete);
+        }
+        if clip.is_some_and(|clip| clip.has_link() && clip.can_play()) {
+            actions.push(MessageAction::OpenInstagram);
         }
         actions
     }
@@ -799,6 +829,7 @@ impl Chat {
         if let Some(service) = &message.service {
             return wrap_lines(&clean(service, 4000, true), width);
         }
+        let clip = Clip::from_message(message);
         let text = clean(&message.text, 4000, true);
         let attachment = message
             .unsupported
@@ -808,7 +839,10 @@ impl Chat {
                 message
                     .media
                     .as_ref()
-                    .filter(|media| !inline_photo || media.kind != "photo")
+                    .filter(|media| {
+                        !(inline_photo && media.kind == "photo"
+                            || clip.is_some_and(Clip::has_video) && media.kind == "video")
+                    })
                     .map(|media| format!("[{}]", clean(&media.kind, 80, false)))
             });
         let body = match attachment {
@@ -836,7 +870,7 @@ impl Chat {
             }
         }
 
-        if !inline_photo || !body.is_empty() {
+        if !clip.is_some_and(|clip| clip.preview_only) && (!inline_photo || !body.is_empty()) {
             lines.extend(message_bubble(&body, width, message.outgoing));
         }
         lines
@@ -889,6 +923,7 @@ impl Chat {
 
     fn draw(&mut self, frame: &mut Frame<'_>, photos: &mut Photos, reels: &mut Reels) {
         photos.begin_frame();
+        reels.begin_frame();
         let [content, footer] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
         let conversation = if self.editing {
@@ -911,10 +946,6 @@ impl Chat {
             frame.render_stateful_widget(list, rooms, &mut self.selected);
             conversation
         };
-        if reels.is_open() {
-            reels.draw(frame, conversation, footer);
-            return;
-        }
 
         let room = self
             .timeline
@@ -991,8 +1022,20 @@ impl Chat {
                                 )
                             }));
                         }
-                        let reaction_row =
+                        let mut reaction_row =
                             text_rows + photo.map_or(0, |_| usize::from(photos::ROWS)) + 1;
+                        if Clip::from_message(message).is_some() {
+                            lines.extend((0..photos::CLIP_ROWS).map(|offset| {
+                                (
+                                    LinePosition {
+                                        message: message.id,
+                                        row: reaction_row + usize::from(offset),
+                                    },
+                                    TimelineRow::Clip { offset },
+                                )
+                            }));
+                            reaction_row += usize::from(photos::CLIP_ROWS);
+                        }
                         lines.extend(
                             reaction_lines(message, usize::from(inner.width))
                                 .into_iter()
@@ -1036,6 +1079,7 @@ impl Chat {
                 None => Vec::new(),
             };
             let mut previews = Vec::new();
+            let mut clips = Vec::new();
             let mut selected_row = None;
             let lines: Vec<_> = rows
                 .into_iter()
@@ -1058,12 +1102,47 @@ impl Chat {
                             }
                             Line::default()
                         }
+                        TimelineRow::Clip { offset } => {
+                            if row == 0 || offset == 0 {
+                                clips.push((position.message, row as u16, offset, selected));
+                            }
+                            Line::default()
+                        }
                     }
                 })
                 .collect();
             frame.render_widget(Paragraph::new(lines), inner);
             for (id, row, offset, outgoing) in previews {
                 photos.draw(frame, inner, id, row, offset, outgoing);
+            }
+            for (id, row, skipped, selected) in clips {
+                if let Some(message) = self.history.messages.get(&id)
+                    && let Some(clip) = Clip::from_message(message)
+                {
+                    let thumbnail = if photos.supports_images() {
+                        reels.thumbnail(clip)
+                    } else {
+                        None
+                    };
+                    let caption = message
+                        .link_preview
+                        .as_ref()
+                        .map(|link| clean(&link.title, 40, false))
+                        .filter(|title| !title.trim().is_empty() && !title.contains("://"));
+                    photos.draw_clip(
+                        frame,
+                        inner,
+                        thumbnail,
+                        photos::ClipFrame {
+                            row,
+                            skipped,
+                            outgoing: message.outgoing,
+                            selected,
+                            title: clip.label(),
+                            caption: caption.as_deref(),
+                        },
+                    );
+                }
             }
             if inner.width > photos::MAX_COLUMNS
                 && let Some(row) = selected_row
@@ -1106,10 +1185,12 @@ impl Chat {
                 {
                     "Updating message…"
                 }
-                None => send_error.unwrap_or("↑/↓ Select message   Enter Actions   Esc Write"),
+                None => send_error
+                    .or(reels.status())
+                    .unwrap_or("↑/↓ Select message   Enter Actions   Esc Write"),
             }
-        } else if let Some(error) = send_error {
-            error
+        } else if let Some(status) = send_error.or(reels.status()) {
+            status
         } else if !self.status.is_empty() {
             &self.status
         } else if let Some(error) = self.history.error.as_deref() {
@@ -1170,36 +1251,48 @@ impl Chat {
                 };
                 items.push(Span::styled(" Remove ", style));
             }
-            let selected_end: usize = items.iter().take(selected + 1).map(Span::width).sum();
-            let offset = selected_end.saturating_sub(usize::from(inner.width)) as u16;
-            frame.render_widget(Paragraph::new(Line::from(items)).scroll((0, offset)), inner);
+            draw_action_items(frame, inner, items, selected);
             return;
         }
-        let line = if action == MessageAction::ConfirmDelete {
-            Line::from("Unsend this message for everyone?")
-        } else {
-            Line::from(
-                self.message_actions(id)
-                    .into_iter()
-                    .map(|choice| {
-                        let label = match choice {
-                            MessageAction::Reply => " Reply ",
-                            MessageAction::React => " React ",
-                            MessageAction::Delete => " Delete ",
-                            _ => unreachable!("only top-level actions are listed"),
-                        };
-                        let style = if action == choice {
-                            highlight
-                        } else {
-                            Style::new()
-                        };
-                        Span::styled(label, style)
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        };
-        frame.render_widget(Paragraph::new(line), inner);
+        if action == MessageAction::ConfirmDelete {
+            frame.render_widget(Paragraph::new("Unsend this message for everyone?"), inner);
+            return;
+        }
+        let actions = self.message_actions(id);
+        let selected = actions
+            .iter()
+            .position(|choice| *choice == action)
+            .unwrap_or(0);
+        let items = actions
+            .into_iter()
+            .enumerate()
+            .map(|(index, choice)| {
+                let label = match choice {
+                    MessageAction::Play => " Play ",
+                    MessageAction::Reply => " Reply ",
+                    MessageAction::React => " React ",
+                    MessageAction::Delete => " Delete ",
+                    MessageAction::OpenInstagram => " Open Instagram ",
+                    _ => unreachable!("only top-level actions are listed"),
+                };
+                Span::styled(
+                    label,
+                    if index == selected {
+                        highlight
+                    } else {
+                        Style::new()
+                    },
+                )
+            })
+            .collect();
+        draw_action_items(frame, inner, items, selected);
     }
+}
+
+fn draw_action_items(frame: &mut Frame<'_>, area: Rect, items: Vec<Span<'_>>, selected: usize) {
+    let selected_end: usize = items.iter().take(selected + 1).map(Span::width).sum();
+    let offset = selected_end.saturating_sub(usize::from(area.width)) as u16;
+    frame.render_widget(Paragraph::new(Line::from(items)).scroll((0, offset)), area);
 }
 
 fn same_emoji(left: &str, right: &str) -> bool {
@@ -1252,6 +1345,9 @@ fn selectable(message: &Message) -> bool {
 }
 
 fn message_snippet(message: &Message) -> String {
+    if let Some(clip) = Clip::from_message(message).filter(|clip| clip.preview_only) {
+        return clip.label().into();
+    }
     let text = clean(message.text.trim(), 84, false);
     if !text.is_empty() {
         return text;
@@ -1478,6 +1574,41 @@ mod tests {
         assert_eq!(lines[0].spans[0].content, "↪ Can you make it?");
         assert_eq!(lines[0].alignment, Some(Alignment::Right));
         assert_eq!(lines[1].spans[1].content, "Yes");
+    }
+
+    #[test]
+    fn a_reel_only_message_has_actions_and_no_text_bubble() {
+        let url = "https://www.instagram.com/reel/ABC123/?igsh=abc";
+        let mut message: Message = serde_json::from_value(json!({
+            "id": 20, "chat_id": 1, "outgoing": true, "deletable": true, "text": url,
+            "link_preview": {"url": url, "title": "Shared reel", "image": {"file_id": 12}}
+        }))
+        .unwrap();
+        let mut chat = Chat::default();
+        assert!(
+            chat.message_lines(&message, 80, ConversationKind::Direct, false)
+                .is_empty()
+        );
+        assert_eq!(message_snippet(&message), "Reel");
+
+        message.text = format!("{url} This is worth watching");
+        let lines = chat.message_lines(&message, 80, ConversationKind::Direct, false);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.to_string().contains("worth watching"))
+        );
+        chat.history.insert_live(message);
+        assert!(
+            chat.message_actions(20)
+                == [
+                    MessageAction::Play,
+                    MessageAction::Reply,
+                    MessageAction::React,
+                    MessageAction::Delete,
+                    MessageAction::OpenInstagram,
+                ]
+        );
     }
 
     #[test]

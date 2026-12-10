@@ -11,6 +11,7 @@ use image::{DynamicImage, ImageReader, Limits};
 use ratatui::{
     Frame,
     layout::{Alignment, Rect, Size},
+    style::{Color, Style},
     text::Line,
     widgets::Paragraph,
 };
@@ -21,21 +22,29 @@ use ratatui_image::{
 use serde_json::json;
 use tokio::{task::JoinHandle, time::Instant};
 
-use crate::{
-    helper::{DownloadedFile, Helper, Message, Reply, local_file},
-    reels,
-};
+use crate::helper::{DownloadedFile, Helper, Message, Reply, local_file};
 
 pub const ROWS: u16 = 6;
 pub const MAX_COLUMNS: u16 = 26;
+pub const CLIP_ROWS: u16 = 8;
+const CLIP_COLUMNS: u16 = 18;
 const CACHE_SIZE: usize = 8;
 const FAILED_LIMIT: usize = 96;
 const FILE_LIMIT: u64 = 20 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(45);
 
+pub struct ClipFrame<'a> {
+    pub row: u16,
+    pub skipped: u16,
+    pub outgoing: bool,
+    pub selected: bool,
+    pub title: &'static str,
+    pub caption: Option<&'a str>,
+}
+
 struct Preview {
     image: DynamicImage,
-    protocol: Option<(u16, SlicedProtocol)>,
+    protocol: Option<(Size, SlicedProtocol)>,
     drawn: u64,
 }
 
@@ -86,7 +95,6 @@ impl Photos {
                         (media.size <= FILE_LIMIT && media.file_id > 0).then_some(media.file_id)
                     })
             })
-            .or_else(|| reels::thumbnail(message))
     }
 
     pub fn begin_frame(&mut self) {
@@ -103,36 +111,162 @@ impl Photos {
         skipped: u16,
         outgoing: bool,
     ) {
-        self.visible.push(id);
-        if let Some(preview) = self.previews.get_mut(&id) {
-            preview.drawn = self.clock;
-            let width = area.width.min(MAX_COLUMNS);
-            if preview
-                .protocol
-                .as_ref()
-                .is_none_or(|(columns, _)| *columns != width)
-                && let Some(picker) = &self.picker
-            {
-                preview.protocol = SlicedProtocol::new(
-                    picker,
-                    preview.image.clone(),
-                    Some(Size::new(width, ROWS)),
-                )
-                .ok()
-                .map(|protocol| (width, protocol));
-            }
-            if let Some((_, protocol)) = &preview.protocol {
-                let x = if outgoing {
-                    area.width.saturating_sub(protocol.size().width)
-                } else {
-                    0
-                };
-                let position = SignedPosition::from((x as i16, row as i16 - skipped as i16));
-                frame.render_widget(SlicedImage::new(protocol, position), area);
-                return;
-            }
+        let size = Size::new(area.width.min(MAX_COLUMNS), ROWS);
+        let top = row as i16 - skipped as i16;
+        if self.draw_image(
+            frame,
+            area,
+            id,
+            top,
+            size,
+            if outgoing {
+                Alignment::Right
+            } else {
+                Alignment::Left
+            },
+        ) {
+            return;
         }
-        let label = if self.failed.contains(&id) || self.previews.contains_key(&id) {
+        let alignment = if outgoing {
+            Alignment::Right
+        } else {
+            Alignment::Left
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(self.label(id)).alignment(alignment)),
+            Rect::new(area.x, area.y + row, area.width, 1),
+        );
+    }
+
+    pub fn supports_images(&self) -> bool {
+        self.picker.is_some()
+    }
+
+    pub fn draw_clip(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        thumbnail: Option<i32>,
+        clip: ClipFrame<'_>,
+    ) {
+        let ClipFrame {
+            row,
+            skipped,
+            outgoing,
+            selected,
+            title,
+            caption,
+        } = clip;
+        let width = area.width.min(CLIP_COLUMNS);
+        let x = if outgoing {
+            area.right() - width
+        } else {
+            area.x
+        };
+        let height = (CLIP_ROWS - skipped).min(area.height - row);
+        let y = area.y + row;
+        let border = if selected {
+            Style::new().fg(Color::Black).bg(Color::Cyan)
+        } else {
+            Style::new().fg(Color::DarkGray)
+        };
+        let inside = usize::from(width.saturating_sub(2));
+
+        for index in 0..height {
+            let at = skipped + index;
+            let row = Rect::new(x, y + index, width, 1);
+            let line = if at == 0 {
+                let title = if title.len() <= inside { title } else { "" };
+                Line::styled(format!("┌{:─^inside$}┐", title), border)
+            } else if at == CLIP_ROWS - 1 {
+                Line::styled(format!("└{}┘", "─".repeat(inside)), border)
+            } else {
+                if width > 1 {
+                    frame
+                        .buffer_mut()
+                        .set_string(x + width - 1, row.y, "│", border);
+                }
+                Line::styled("│", border)
+            };
+            frame.render_widget(Paragraph::new(line), row);
+        }
+        if inside == 0 {
+            return;
+        }
+
+        let inner = Rect::new(
+            x + 1,
+            y + u16::from(skipped == 0),
+            inside as u16,
+            height
+                .saturating_sub(u16::from(skipped == 0) + u16::from(skipped + height == CLIP_ROWS)),
+        );
+        let top = 1_i16 - skipped as i16 - i16::from(skipped == 0);
+        if let Some(id) = thumbnail
+            && self.draw_image(
+                frame,
+                inner,
+                id,
+                top,
+                Size::new(inside as u16, CLIP_ROWS - 2),
+                Alignment::Center,
+            )
+        {
+            return;
+        }
+        let label_row = CLIP_ROWS / 2;
+        if (skipped..skipped + height).contains(&label_row) {
+            let label = if let Some(id) = thumbnail {
+                self.label(id)
+            } else {
+                caption.unwrap_or("▶")
+            };
+            frame.render_widget(
+                Paragraph::new(label).centered(),
+                Rect::new(x + 1, y + label_row - skipped, inside as u16, 1),
+            );
+        }
+    }
+
+    fn draw_image(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        id: i32,
+        top: i16,
+        size: Size,
+        alignment: Alignment,
+    ) -> bool {
+        self.visible.push(id);
+        let (Some(picker), Some(preview)) = (&self.picker, self.previews.get_mut(&id)) else {
+            return false;
+        };
+        preview.drawn = self.clock;
+        if preview
+            .protocol
+            .as_ref()
+            .is_none_or(|(current, _)| *current != size)
+        {
+            preview.protocol = SlicedProtocol::new(picker, preview.image.clone(), Some(size))
+                .ok()
+                .map(|protocol| (size, protocol));
+        }
+        if let Some((_, protocol)) = &preview.protocol {
+            let padding = area.width.saturating_sub(protocol.size().width);
+            let x = match alignment {
+                Alignment::Left => 0,
+                Alignment::Center => padding / 2,
+                Alignment::Right => padding,
+            };
+            let position = SignedPosition::from((x as i16, top));
+            frame.render_widget(SlicedImage::new(protocol, position), area);
+            return true;
+        }
+        false
+    }
+
+    fn label(&self, id: i32) -> &'static str {
+        if self.failed.contains(&id) || self.previews.contains_key(&id) {
             "Preview unavailable"
         } else if self
             .download
@@ -146,16 +280,7 @@ impl Photos {
             "Loading preview…"
         } else {
             "[preview]"
-        };
-        let alignment = if outgoing {
-            Alignment::Right
-        } else {
-            Alignment::Left
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(label).alignment(alignment)),
-            Rect::new(area.x, area.y + row, area.width, 1),
-        );
+        }
     }
 
     pub async fn request_visible(&mut self, helper: &mut Helper) -> std::io::Result<()> {

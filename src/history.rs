@@ -267,7 +267,13 @@ impl History {
             let first = lines.partition_point(|(position, _)| *position < first_row);
             let after = lines.partition_point(|(position, _)| position.message <= focused);
             if first < after {
-                if after <= start {
+                if after - first <= height {
+                    if first < start {
+                        start = first.min(max_start);
+                    } else if after > start.saturating_add(height) {
+                        start = after.saturating_sub(height).min(max_start);
+                    }
+                } else if after <= start {
                     start = after.saturating_sub(1).min(max_start);
                 } else if first >= start.saturating_add(height) {
                     start = (first + 1).saturating_sub(height).min(max_start);
@@ -439,5 +445,21 @@ mod tests {
         assert_eq!(older[0].0.message, 4);
         let newer = history.visible(rows(), 3, Some(10));
         assert_eq!(newer.last().map(|(position, _)| position.message), Some(10));
+    }
+
+    #[test]
+    fn focus_reveals_the_whole_selected_preview_if_it_fits() {
+        let mut history = History::default();
+        let rows = || {
+            (1..=4)
+                .flat_map(|message| (1..=4).map(move |row| (LinePosition { message, row }, ())))
+                .collect()
+        };
+        history.visible(rows(), 5, None);
+
+        let older = history.visible(rows(), 5, Some(3));
+        assert_eq!(older[0].0, LinePosition { message: 3, row: 1 });
+        let newer = history.visible(rows(), 5, Some(4));
+        assert_eq!(newer[4].0, LinePosition { message: 4, row: 4 });
     }
 }

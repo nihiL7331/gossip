@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::VecDeque,
     ffi::OsString,
     future, io,
     path::{Path, PathBuf},
@@ -7,13 +7,6 @@ use std::{
     time::Duration,
 };
 
-use crossterm::event::KeyCode;
-use ratatui::{
-    Frame,
-    layout::{Constraint, Layout, Rect},
-    style::{Modifier, Style},
-    widgets::{Block, List, ListState, Paragraph},
-};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::{
@@ -24,7 +17,7 @@ use tokio::{
 use crate::helper::{DownloadedFile, Helper, Media, Message, Reply, clean, local_file};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_CLIPS: usize = 32;
+const PREVIEW_CACHE_SIZE: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Video {
@@ -41,10 +34,82 @@ impl Video {
     }
 }
 
-struct Clip {
-    label: String,
-    code: Option<String>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReelLink<'a> {
+    Post(&'a str),
+    Share(&'a str),
+}
+
+#[derive(Clone, Copy)]
+pub struct Clip<'a> {
+    link: Option<ReelLink<'a>>,
     video: Option<Video>,
+    thumbnail: Option<i32>,
+    pub preview_only: bool,
+}
+
+impl<'a> Clip<'a> {
+    pub fn from_message(message: &'a Message) -> Option<Self> {
+        if message.service.is_some() {
+            return None;
+        }
+        let video = message.media.as_ref().and_then(Video::from_media);
+        let text = message.text.trim();
+        let bare_link = reel_link(text);
+        let link = bare_link.or_else(|| reel_links(message).next());
+        if link.is_none() && video.is_none() {
+            return None;
+        }
+        let thumbnail = message
+            .media
+            .as_ref()
+            .filter(|_| video.is_some())
+            .and_then(|media| media.thumbnail.as_ref())
+            .or_else(|| {
+                let preview = message.link_preview.as_ref()?;
+                let shared = reel_link(&preview.url)?;
+                preview.image.as_ref().filter(|_| Some(shared) == link)
+            })
+            .map(|image| image.file_id)
+            .filter(|id| *id > 0);
+        Some(Self {
+            link,
+            video,
+            thumbnail,
+            preview_only: message.unsupported.is_none()
+                && (message.media.is_none() || video.is_some())
+                && (bare_link.is_some() || text.is_empty()),
+        })
+    }
+
+    pub fn has_video(self) -> bool {
+        self.video.is_some()
+    }
+
+    pub fn can_play(self) -> bool {
+        self.has_video() || self.code().is_some()
+    }
+
+    fn code(self) -> Option<&'a str> {
+        match self.link {
+            Some(ReelLink::Post(code)) => Some(code),
+            _ => None,
+        }
+    }
+
+    pub fn has_link(self) -> bool {
+        self.link.is_some()
+    }
+
+    pub fn label(self) -> &'static str {
+        if self.has_link() { "Reel" } else { "Video" }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Resolved {
+    video: Option<Video>,
+    thumbnail: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -58,7 +123,7 @@ struct Post {
 }
 
 enum Work {
-    Resolve,
+    Resolve { code: String, play: bool },
     Video { file: i32, audio: Option<i32> },
     Audio { file: i32, video: PathBuf },
 }
@@ -69,14 +134,11 @@ struct Pending {
     work: Work,
 }
 
-struct Chooser {
-    clips: Vec<Clip>,
-    selected: ListState,
-}
-
 pub struct Reels {
     root: PathBuf,
-    chooser: Option<Chooser>,
+    resolved: VecDeque<(String, Resolved)>,
+    visible_code: Option<String>,
+    instagram_ready: bool,
     pending: Option<Pending>,
     external: Option<(Child, bool)>,
     status: String,
@@ -86,115 +148,106 @@ impl Reels {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
-            chooser: None,
+            resolved: VecDeque::new(),
+            visible_code: None,
+            instagram_ready: false,
             pending: None,
             external: None,
             status: String::new(),
         }
     }
 
-    pub fn open<'a>(&mut self, messages: impl Iterator<Item = &'a Message>) {
-        let mut clips = Vec::new();
-        let mut seen = HashSet::new();
-        for message in messages {
-            let video = message.media.as_ref().and_then(Video::from_media);
-            let mut codes = reel_links(message)
-                .filter(|code| seen.insert((*code).to_owned()))
-                .peekable();
-            let label = message
-                .link_preview
-                .as_ref()
-                .map(|link| link.title.as_str())
-                .filter(|title| !title.is_empty())
-                .unwrap_or_else(|| message.text.lines().next().unwrap_or(""));
-            let label = clean(label, 84, false);
-            if let Some(code) = codes.next() {
-                let mut direct = if codes.peek().is_none() { video } else { None };
-                for code in std::iter::once(code)
-                    .chain(codes)
-                    .take(MAX_CLIPS - clips.len())
+    pub fn status(&self) -> Option<&str> {
+        (!self.status.is_empty()).then_some(self.status.as_str())
+    }
+
+    pub fn set_instagram_ready(&mut self, ready: bool) {
+        self.instagram_ready = ready;
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.visible_code = None;
+    }
+
+    fn resolved(&self, code: &str) -> Option<Resolved> {
+        self.resolved
+            .iter()
+            .find_map(|(key, value)| (key == code).then_some(*value))
+    }
+
+    pub fn thumbnail(&mut self, clip: Clip<'_>) -> Option<i32> {
+        if clip.thumbnail.is_some() {
+            return clip.thumbnail;
+        }
+        let code = clip.code()?;
+        if let Some(resolved) = self.resolved(code) {
+            return resolved.thumbnail;
+        }
+        if self.instagram_ready && self.visible_code.is_none() {
+            self.visible_code = Some(code.to_owned());
+        }
+        None
+    }
+
+    pub async fn request_visible(&mut self, helper: &mut Helper) -> io::Result<()> {
+        if self.pending.is_none()
+            && let Some(code) = self.visible_code.take()
+        {
+            self.resolve(code, false, helper).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn open(&mut self, clip: Clip<'_>, helper: &mut Helper) -> io::Result<()> {
+        if self.external.is_some() {
+            return Ok(());
+        }
+        if let Some(pending) = &mut self.pending {
+            match &mut pending.work {
+                Work::Resolve { code, play }
+                    if clip.video.is_none() && Some(code.as_str()) == clip.code() =>
                 {
-                    let title = if label.trim().is_empty() || reel_code(label.trim()) == Some(code)
-                    {
-                        code
-                    } else {
-                        label.as_str()
-                    };
-                    clips.push(Clip {
-                        label: format!("Reel  {title}"),
-                        code: Some(code.to_owned()),
-                        video: direct.take(),
-                    });
+                    *play = true;
+                    self.status = "Finding reel…".into();
+                    return Ok(());
                 }
-            } else if let Some(video) = video {
-                clips.push(Clip {
-                    label: if label.trim().is_empty() {
-                        "Video attachment".into()
-                    } else {
-                        format!("Video  {label}")
-                    },
-                    code: None,
-                    video: Some(video),
-                });
-            }
-            if clips.len() >= MAX_CLIPS {
-                break;
+                Work::Resolve { play: false, .. } => self.cancel(helper).await?,
+                _ => return Ok(()),
             }
         }
-        let mut selected = ListState::default();
-        if !clips.is_empty() {
-            selected.select(Some(0));
+        if let Some(video) = clip.video.or_else(|| self.resolved(clip.code()?)?.video) {
+            self.download_video(video, helper).await?;
+        } else if let Some(code) = clip.code() {
+            self.resolve(code.to_owned(), true, helper).await?;
         }
-        self.chooser = Some(Chooser { clips, selected });
-        if self.external.is_none() {
-            self.status.clear();
+        Ok(())
+    }
+
+    pub fn open_browser(&mut self, clip: Clip<'_>) {
+        if let Some(link) = clip.link
+            && self.external.is_none()
+        {
+            let url = match link {
+                ReelLink::Post(code) => format!("https://www.instagram.com/reel/{code}/"),
+                ReelLink::Share(url) => url.to_owned(),
+            };
+            let mut browser = Command::new("xdg-open");
+            browser.arg(url);
+            self.launch(browser, false);
         }
     }
 
-    pub fn is_open(&self) -> bool {
-        self.chooser.is_some()
-    }
-
-    pub async fn key(&mut self, code: KeyCode, helper: &mut Helper) -> io::Result<()> {
-        if matches!(code, KeyCode::Esc | KeyCode::Char('v')) {
-            self.close(helper).await?;
-            return Ok(());
-        }
-        if self.pending.is_some() || self.external.is_some() {
-            return Ok(());
-        }
-        let Some(chooser) = &mut self.chooser else {
-            return Ok(());
-        };
-        let Some(index) = chooser.selected.selected() else {
-            return Ok(());
-        };
-        let clip = &chooser.clips[index];
-        match code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                chooser.selected.select(Some(index.saturating_sub(1)))
-            }
-            KeyCode::Down | KeyCode::Char('j') => chooser
-                .selected
-                .select(Some((index + 1).min(chooser.clips.len() - 1))),
-            KeyCode::Enter => {
-                if let Some(video) = clip.video {
-                    self.download_video(video, helper).await?;
-                } else if let Some(code) = &clip.code {
-                    let id = helper
-                        .request("load_post", json!({"network": "instagram", "code": code}))
-                        .await?;
-                    self.set_pending(id, Work::Resolve, "Finding reel…");
-                }
-            }
-            KeyCode::Char('o') => {
-                if let Some(code) = &clip.code {
-                    let mut browser = Command::new("xdg-open");
-                    browser.arg(format!("https://www.instagram.com/reel/{code}/"));
-                    self.launch(browser, false);
-                }
-            }
-            _ => {}
+    async fn resolve(&mut self, code: String, play: bool, helper: &mut Helper) -> io::Result<()> {
+        let id = helper
+            .request("load_post", json!({"network": "instagram", "code": code}))
+            .await?;
+        self.pending = Some(Pending {
+            request: id,
+            deadline: Instant::now() + TIMEOUT,
+            work: Work::Resolve { code, play },
+        });
+        if play {
+            self.status = "Finding reel…".into();
         }
         Ok(())
     }
@@ -206,21 +259,40 @@ impl Reels {
         if pending.request != reply.id {
             return Ok(false);
         }
-        if let Some(error) = &reply.error {
-            self.pending = None;
-            self.status = clean(&error.message, 180, false);
-        } else if matches!(pending.work, Work::Resolve) {
-            self.pending = None;
-            let video = reply
+        if matches!(pending.work, Work::Resolve { .. }) {
+            let Work::Resolve { code, play } = self.pending.take().expect("matched request").work
+            else {
+                unreachable!();
+            };
+            let post = reply
                 .result
                 .as_ref()
-                .and_then(|result| PostReply::deserialize(result).ok())
-                .and_then(|result| result.post.media.iter().find_map(Video::from_media));
-            if let Some(video) = video {
-                self.download_video(video, helper).await?;
-            } else {
-                self.status = "Instagram did not provide a playable video".into();
+                .and_then(|result| PostReply::deserialize(result).ok());
+            let media = post
+                .as_ref()
+                .map(|post| post.post.media.as_slice())
+                .unwrap_or_default();
+            let resolved = Resolved {
+                video: media.iter().find_map(Video::from_media),
+                thumbnail: media.iter().find_map(|media| {
+                    let image = media.thumbnail.as_ref()?;
+                    (image.file_id > 0).then_some(image.file_id)
+                }),
+            };
+            self.remember(code, resolved);
+            if play {
+                if let Some(video) = resolved.video {
+                    self.download_video(video, helper).await?;
+                } else {
+                    self.status = reply.error.as_ref().map_or_else(
+                        || "Instagram did not provide a playable video".into(),
+                        |error| clean(&error.message, 180, false),
+                    );
+                }
             }
+        } else if let Some(error) = &reply.error {
+            self.pending = None;
+            self.status = clean(&error.message, 180, false);
         }
         Ok(true)
     }
@@ -235,7 +307,7 @@ impl Reels {
         };
         let id = match &pending.work {
             Work::Video { file, .. } | Work::Audio { file, .. } => *file,
-            Work::Resolve => return Ok(false),
+            Work::Resolve { .. } => return Ok(false),
         };
         if id != file.id || (!file.done && file.error.is_none()) {
             return Ok(false);
@@ -271,7 +343,7 @@ impl Reels {
             }
             Work::Video { audio: None, .. } => self.play(&path, None),
             Work::Audio { video, .. } => self.play(&video, Some(&path)),
-            Work::Resolve => unreachable!("only a download matches a file event"),
+            Work::Resolve { .. } => unreachable!("only a download matches a file event"),
         }
         Ok(true)
     }
@@ -282,19 +354,41 @@ impl Reels {
 
     pub async fn close(&mut self, helper: &mut Helper) -> io::Result<()> {
         self.cancel(helper).await?;
-        self.chooser = None;
+        self.status.clear();
         Ok(())
     }
 
     pub async fn timeout(&mut self, helper: &mut Helper) -> io::Result<()> {
+        let preview = match self.pending.as_ref().map(|pending| &pending.work) {
+            Some(Work::Resolve { code, play: false }) => Some(code.clone()),
+            _ => None,
+        };
         self.cancel(helper).await?;
-        self.status = "Loading the video timed out".into();
+        if let Some(code) = preview {
+            self.remember(
+                code,
+                Resolved {
+                    video: None,
+                    thumbnail: None,
+                },
+            );
+        } else {
+            self.status = "Loading the video timed out".into();
+        }
         Ok(())
+    }
+
+    fn remember(&mut self, code: String, resolved: Resolved) {
+        self.resolved.retain(|(key, _)| key != &code);
+        if self.resolved.len() >= PREVIEW_CACHE_SIZE {
+            self.resolved.pop_front();
+        }
+        self.resolved.push_back((code, resolved));
     }
 
     async fn cancel(&mut self, helper: &mut Helper) -> io::Result<()> {
         if let Some(pending) = self.pending.take()
-            && matches!(pending.work, Work::Resolve)
+            && matches!(pending.work, Work::Resolve { .. })
         {
             helper
                 .request("cancel", json!({"id": pending.request}))
@@ -372,41 +466,6 @@ impl Reels {
             (false, false) => "Could not open Instagram in the browser".into(),
         };
     }
-
-    pub fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, footer: Rect) {
-        let Some(chooser) = &mut self.chooser else {
-            return;
-        };
-        let block = Block::bordered().title(" Reels and videos ");
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        if chooser.clips.is_empty() {
-            frame.render_widget(
-                Paragraph::new("No reels or videos in the loaded messages"),
-                inner,
-            );
-        } else {
-            let [list_area, status_area] =
-                Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
-            let list = List::new(chooser.clips.iter().map(|clip| clip.label.as_str()))
-                .highlight_symbol("› ")
-                .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
-            frame.render_stateful_widget(list, list_area, &mut chooser.selected);
-            frame.render_widget(Paragraph::new(self.status.as_str()), status_area);
-        }
-        let has_link = chooser
-            .selected
-            .selected()
-            .is_some_and(|index| chooser.clips[index].code.is_some());
-        let controls = if chooser.clips.is_empty() {
-            "Esc Chats"
-        } else if has_link {
-            "↑/↓ Select   Enter Play   o Open Instagram   Esc Chats"
-        } else {
-            "↑/↓ Select   Enter Play   Esc Chats"
-        };
-        frame.render_widget(Paragraph::new(controls), footer);
-    }
 }
 
 fn video_command(path: &Path, audio: Option<&Path>) -> Command {
@@ -428,7 +487,7 @@ fn video_command(path: &Path, audio: Option<&Path>) -> Command {
     command
 }
 
-fn reel_links(message: &Message) -> impl Iterator<Item = &str> {
+fn reel_links(message: &Message) -> impl Iterator<Item = ReelLink<'_>> {
     message
         .link_preview
         .iter()
@@ -441,30 +500,17 @@ fn reel_links(message: &Message) -> impl Iterator<Item = &str> {
                 .filter_map(|entity| entity.url.as_deref()),
         )
         .chain(message.text.split_whitespace())
-        .filter_map(reel_code)
+        .filter_map(reel_link)
 }
 
-pub fn thumbnail(message: &Message) -> Option<i32> {
-    if let Some(media) = &message.media
-        && Video::from_media(media).is_some()
-    {
-        return media
-            .thumbnail
-            .as_ref()
-            .map(|thumbnail| thumbnail.file_id)
-            .filter(|id| *id > 0);
-    }
-    let preview = message.link_preview.as_ref()?;
-    reel_code(&preview.url)?;
-    preview
-        .image
-        .as_ref()
-        .map(|thumbnail| thumbnail.file_id)
-        .filter(|id| *id > 0)
-}
-
-fn reel_code(url: &str) -> Option<&str> {
+fn reel_link(url: &str) -> Option<ReelLink<'_>> {
     let trimmed = url.trim_matches(['(', ')', '[', ']', '<', '>', '"', '\'', ',', '.', '!']);
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
     let (scheme, address) = trimmed.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
         return None;
@@ -495,7 +541,11 @@ fn reel_code(url: &str) -> Option<&str> {
         && code
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
-    .then_some(code)
+    .then_some(if prefix == "share/reel" {
+        ReelLink::Share(trimmed)
+    } else {
+        ReelLink::Post(code)
+    })
 }
 
 #[cfg(test)]
@@ -505,13 +555,15 @@ mod tests {
     #[test]
     fn reel_links_accept_share_urls_and_reject_other_hosts_and_paths() {
         assert_eq!(
-            reel_code("(https://www.instagram.com/reel/Ab_c-1/?igsh=abc)"),
-            Some("Ab_c-1")
+            reel_link("(https://www.instagram.com/reel/Ab_c-1/?igsh=abc)"),
+            Some(ReelLink::Post("Ab_c-1"))
         );
         assert_eq!(
-            reel_code("https://instagram.com/example.name/reels/ABC/#fragment"),
-            Some("ABC")
+            reel_link("https://instagram.com/example.name/reels/ABC/#fragment"),
+            Some(ReelLink::Post("ABC"))
         );
+        let share = "https://www.instagram.com/share/reel/BaC/?igsh=abc";
+        assert_eq!(reel_link(share), Some(ReelLink::Share(share)));
         for invalid in [
             "https://instagram.com.example.org/reel/Ab/",
             "https://instagram.com@other.example/reel/Ab/",
@@ -519,7 +571,7 @@ mod tests {
             "https://instagram.com/reel/Ab/extra",
             "https://instagram.com/reel/%2fetc",
         ] {
-            assert_eq!(reel_code(invalid), None);
+            assert_eq!(reel_link(invalid), None);
         }
     }
 }
