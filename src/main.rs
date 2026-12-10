@@ -3,7 +3,7 @@ mod composer;
 mod helper;
 mod history;
 mod photos;
-mod reels;
+mod shared_media;
 
 use std::{env, error::Error, io::IsTerminal};
 

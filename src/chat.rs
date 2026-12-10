@@ -35,7 +35,7 @@ use crate::{
     },
     history::{History, LinePosition, Page},
     photos::{self, Photos},
-    reels::{Clip, Reels},
+    shared_media::{MediaPreview, SharedMedia},
 };
 
 const BROWSE_CONTROLS: &str = "↑/↓ Chats   Enter Write   PgUp/PgDn Scroll   End Latest   q Quit";
@@ -61,7 +61,7 @@ enum TimelineRow {
         offset: u16,
         outgoing: bool,
     },
-    Clip {
+    SharedPreview {
         offset: u16,
     },
 }
@@ -157,10 +157,10 @@ pub fn start(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
     }
 
     let result = ratatui::run(|terminal| {
-        let reels = Reels::new(data.clone());
+        let shared_media = SharedMedia::new(data.clone());
         let photos = Photos::new(data);
         execute!(std::io::stdout(), EnableBracketedPaste)?;
-        let result = runtime.block_on(run(terminal, &mut helper, login, photos, reels));
+        let result = runtime.block_on(run(terminal, &mut helper, login, photos, shared_media));
         let restore = execute!(std::io::stdout(), DisableBracketedPaste);
         result.and(restore.map_err(Into::into))
     });
@@ -173,7 +173,7 @@ async fn run(
     helper: &mut Helper,
     login: Vec<(Network, String)>,
     mut photos: Photos,
-    mut reels: Reels,
+    mut shared_media: SharedMedia,
 ) -> Result<(), Box<dyn Error>> {
     let mut keys = EventStream::new();
     let mut chat = Chat {
@@ -194,23 +194,23 @@ async fn run(
             .await?;
         login_requests.push(id);
     }
-    terminal.draw(|frame| chat.draw(frame, &mut photos, &mut reels))?;
+    terminal.draw(|frame| chat.draw(frame, &mut photos, &mut shared_media))?;
 
     loop {
         let photo_deadline = photos.deadline();
-        let reel_deadline = reels.deadline();
+        let media_deadline = shared_media.deadline();
         tokio::select! {
             () = photos.decoded() => {},
-            () = reels.finished() => {},
+            () = shared_media.finished() => {},
             () = wait_for_deadline(photo_deadline) => photos.fail_download(),
-            () = wait_for_deadline(reel_deadline) => reels.timeout(helper).await?,
+            () = wait_for_deadline(media_deadline) => shared_media.timeout(helper).await?,
             event = keys.next() => match event.transpose()? {
                 Some(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
                         return Ok(());
                     }
                     if chat.message_focus.is_some() {
-                        chat.message_key(key, helper, &mut reels).await?;
+                        chat.message_key(key, helper, &mut shared_media).await?;
                     } else if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
                         chat.history.scroll(key.code == KeyCode::PageUp, chat.history_request.is_some());
                     } else if key.code == KeyCode::End
@@ -258,7 +258,7 @@ async fn run(
             },
             frame = helper.receive() => match frame? {
                 helper::Frame::Event(helper::Event::File { file }) => {
-                    if !reels.handle_file(&file, helper).await? && !photos.handle_file(file) {
+                    if !shared_media.handle_file(&file, helper).await? && !photos.handle_file(file) {
                         continue;
                     }
                 }
@@ -271,7 +271,7 @@ async fn run(
                     let was_ready = matches!(accounts[index], AccountState::Ready);
                     accounts[index] = state;
                     if network == Network::Instagram {
-                        reels.set_instagram_ready(matches!(state, AccountState::Ready));
+                        shared_media.set_instagram_ready(matches!(state, AccountState::Ready));
                     }
                     match state {
                         AccountState::Ready if !was_ready => {
@@ -314,7 +314,7 @@ async fn run(
                             chat.status = clean(&error.message, 255, false);
                         }
                     } else if !chat.finish_message_action(&reply) && !photos.handle_reply(&reply)
-                        && !reels.handle_reply(&reply, helper).await?
+                        && !shared_media.handle_reply(&reply, helper).await?
                         && !chat.send_reply(reply)
                     {
                         continue;
@@ -325,7 +325,7 @@ async fn run(
 
         let selected = chat.selected_room();
         if selected != chat.timeline {
-            reels.close(helper).await?;
+            shared_media.close(helper).await?;
             chat.set_timeline(selected);
         }
         if let Some(room) = selected
@@ -336,9 +336,9 @@ async fn run(
             chat.history.start_request();
             chat.history_request = Some(HistoryRequest { id, room, page });
         }
-        terminal.draw(|frame| chat.draw(frame, &mut photos, &mut reels))?;
+        terminal.draw(|frame| chat.draw(frame, &mut photos, &mut shared_media))?;
         photos.request_visible(helper).await?;
-        reels.request_visible(helper).await?;
+        shared_media.request_visible(helper).await?;
     }
 }
 
@@ -444,7 +444,7 @@ impl Chat {
         &mut self,
         key: KeyEvent,
         helper: &mut Helper,
-        reels: &mut Reels,
+        shared_media: &mut SharedMedia,
     ) -> io::Result<()> {
         let Some(focus) = &self.message_focus else {
             return Ok(());
@@ -508,11 +508,16 @@ impl Chat {
             (Some(MessageAction::Play | MessageAction::OpenInstagram), KeyCode::Enter)
                 if pressed =>
             {
-                if let Some(clip) = self.history.messages.get(&id).and_then(Clip::from_message) {
+                if let Some(preview) = self
+                    .history
+                    .messages
+                    .get(&id)
+                    .and_then(MediaPreview::from_message)
+                {
                     if action == Some(MessageAction::Play) {
-                        reels.open(clip, helper).await?;
+                        shared_media.open(preview, helper).await?;
                     } else {
-                        reels.open_browser(clip);
+                        shared_media.open_browser(preview);
                     }
                 }
                 self.set_message_action(None);
@@ -591,10 +596,14 @@ impl Chat {
     }
 
     fn message_actions(&self, id: i64) -> Vec<MessageAction> {
-        let clip = self.history.messages.get(&id).and_then(Clip::from_message);
+        let preview = self
+            .history
+            .messages
+            .get(&id)
+            .and_then(MediaPreview::from_message);
         let mut actions = Vec::new();
-        if let Some(clip) = clip {
-            actions.push(if clip.can_play() {
+        if let Some(preview) = preview {
+            actions.push(if preview.can_play() {
                 MessageAction::Play
             } else {
                 MessageAction::OpenInstagram
@@ -607,7 +616,7 @@ impl Chat {
         if self.can_delete(id) {
             actions.push(MessageAction::Delete);
         }
-        if clip.is_some_and(|clip| clip.has_link() && clip.can_play()) {
+        if preview.is_some_and(|preview| preview.has_link() && preview.can_play()) {
             actions.push(MessageAction::OpenInstagram);
         }
         actions
@@ -829,7 +838,7 @@ impl Chat {
         if let Some(service) = &message.service {
             return wrap_lines(&clean(service, 4000, true), width);
         }
-        let clip = Clip::from_message(message);
+        let preview = MediaPreview::from_message(message);
         let text = clean(&message.text, 4000, true);
         let attachment = message
             .unsupported
@@ -841,7 +850,8 @@ impl Chat {
                     .as_ref()
                     .filter(|media| {
                         !(inline_photo && media.kind == "photo"
-                            || clip.is_some_and(Clip::has_video) && media.kind == "video")
+                            || preview.is_some_and(MediaPreview::has_video)
+                                && media.kind == "video")
                     })
                     .map(|media| format!("[{}]", clean(&media.kind, 80, false)))
             });
@@ -870,7 +880,9 @@ impl Chat {
             }
         }
 
-        if !clip.is_some_and(|clip| clip.preview_only) && (!inline_photo || !body.is_empty()) {
+        if !preview.is_some_and(|preview| preview.preview_only)
+            && (!inline_photo || !body.is_empty())
+        {
             lines.extend(message_bubble(&body, width, message.outgoing));
         }
         lines
@@ -921,9 +933,9 @@ impl Chat {
         }
     }
 
-    fn draw(&mut self, frame: &mut Frame<'_>, photos: &mut Photos, reels: &mut Reels) {
+    fn draw(&mut self, frame: &mut Frame<'_>, photos: &mut Photos, shared_media: &mut SharedMedia) {
         photos.begin_frame();
-        reels.begin_frame();
+        shared_media.begin_frame();
         let [content, footer] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
         let conversation = if self.editing {
@@ -1024,17 +1036,17 @@ impl Chat {
                         }
                         let mut reaction_row =
                             text_rows + photo.map_or(0, |_| usize::from(photos::ROWS)) + 1;
-                        if Clip::from_message(message).is_some() {
-                            lines.extend((0..photos::CLIP_ROWS).map(|offset| {
+                        if MediaPreview::from_message(message).is_some() {
+                            lines.extend((0..photos::CARD_ROWS).map(|offset| {
                                 (
                                     LinePosition {
                                         message: message.id,
                                         row: reaction_row + usize::from(offset),
                                     },
-                                    TimelineRow::Clip { offset },
+                                    TimelineRow::SharedPreview { offset },
                                 )
                             }));
-                            reaction_row += usize::from(photos::CLIP_ROWS);
+                            reaction_row += usize::from(photos::CARD_ROWS);
                         }
                         lines.extend(
                             reaction_lines(message, usize::from(inner.width))
@@ -1079,7 +1091,7 @@ impl Chat {
                 None => Vec::new(),
             };
             let mut previews = Vec::new();
-            let mut clips = Vec::new();
+            let mut cards = Vec::new();
             let mut selected_row = None;
             let lines: Vec<_> = rows
                 .into_iter()
@@ -1102,9 +1114,9 @@ impl Chat {
                             }
                             Line::default()
                         }
-                        TimelineRow::Clip { offset } => {
+                        TimelineRow::SharedPreview { offset } => {
                             if row == 0 || offset == 0 {
-                                clips.push((position.message, row as u16, offset, selected));
+                                cards.push((position.message, row as u16, offset, selected));
                             }
                             Line::default()
                         }
@@ -1115,12 +1127,12 @@ impl Chat {
             for (id, row, offset, outgoing) in previews {
                 photos.draw(frame, inner, id, row, offset, outgoing);
             }
-            for (id, row, skipped, selected) in clips {
+            for (id, row, skipped, selected) in cards {
                 if let Some(message) = self.history.messages.get(&id)
-                    && let Some(clip) = Clip::from_message(message)
+                    && let Some(preview) = MediaPreview::from_message(message)
                 {
                     let thumbnail = if photos.supports_images() {
-                        reels.thumbnail(clip)
+                        shared_media.thumbnail(preview)
                     } else {
                         None
                     };
@@ -1129,16 +1141,16 @@ impl Chat {
                         .as_ref()
                         .map(|link| clean(&link.title, 40, false))
                         .filter(|title| !title.trim().is_empty() && !title.contains("://"));
-                    photos.draw_clip(
+                    photos.draw_card(
                         frame,
                         inner,
                         thumbnail,
-                        photos::ClipFrame {
+                        photos::PreviewCard {
                             row,
                             skipped,
                             outgoing: message.outgoing,
                             selected,
-                            title: clip.label(),
+                            title: preview.label(),
                             caption: caption.as_deref(),
                         },
                     );
@@ -1186,10 +1198,10 @@ impl Chat {
                     "Updating message…"
                 }
                 None => send_error
-                    .or(reels.status())
+                    .or(shared_media.status())
                     .unwrap_or("↑/↓ Select message   Enter Actions   Esc Write"),
             }
-        } else if let Some(status) = send_error.or(reels.status()) {
+        } else if let Some(status) = send_error.or(shared_media.status()) {
             status
         } else if !self.status.is_empty() {
             &self.status
@@ -1345,8 +1357,10 @@ fn selectable(message: &Message) -> bool {
 }
 
 fn message_snippet(message: &Message) -> String {
-    if let Some(clip) = Clip::from_message(message).filter(|clip| clip.preview_only) {
-        return clip.label().into();
+    if let Some(preview) =
+        MediaPreview::from_message(message).filter(|preview| preview.preview_only)
+    {
+        return preview.label().into();
     }
     let text = clean(message.text.trim(), 84, false);
     if !text.is_empty() {
@@ -1607,6 +1621,39 @@ mod tests {
                     MessageAction::React,
                     MessageAction::Delete,
                     MessageAction::OpenInstagram,
+                ]
+        );
+    }
+
+    #[test]
+    fn a_shared_post_opens_in_instagram_and_keeps_message_actions() {
+        let url = "https://www.instagram.com/p/ABC123/?img_index=2";
+        let mut message: Message = serde_json::from_value(json!({
+            "id": 20, "chat_id": 1, "outgoing": true, "deletable": true, "text": url
+        }))
+        .unwrap();
+        let mut chat = Chat::default();
+        assert!(
+            chat.message_lines(&message, 80, ConversationKind::Direct, false)
+                .is_empty()
+        );
+        assert_eq!(message_snippet(&message), "Post");
+
+        message.text = format!("Look at the second slide {url}");
+        let lines = chat.message_lines(&message, 80, ConversationKind::Direct, false);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.to_string().contains("second slide"))
+        );
+        chat.history.insert_live(message);
+        assert!(
+            chat.message_actions(20)
+                == [
+                    MessageAction::OpenInstagram,
+                    MessageAction::Reply,
+                    MessageAction::React,
+                    MessageAction::Delete,
                 ]
         );
     }

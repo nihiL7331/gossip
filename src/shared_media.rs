@@ -35,28 +35,42 @@ impl Video {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReelLink<'a> {
-    Post(&'a str),
-    Share(&'a str),
+enum InstagramLink<'a> {
+    Post { code: &'a str, url: &'a str },
+    Reel(&'a str),
+    ReelShare(&'a str),
+}
+
+impl<'a> InstagramLink<'a> {
+    fn code(self) -> Option<&'a str> {
+        match self {
+            Self::Post { code, .. } | Self::Reel(code) => Some(code),
+            Self::ReelShare(_) => None,
+        }
+    }
+
+    fn same_target(self, other: Self) -> bool {
+        self == other || self.code().zip(other.code()).is_some_and(|(a, b)| a == b)
+    }
 }
 
 #[derive(Clone, Copy)]
-pub struct Clip<'a> {
-    link: Option<ReelLink<'a>>,
+pub struct MediaPreview<'a> {
+    link: Option<InstagramLink<'a>>,
     video: Option<Video>,
     thumbnail: Option<i32>,
     pub preview_only: bool,
 }
 
-impl<'a> Clip<'a> {
+impl<'a> MediaPreview<'a> {
     pub fn from_message(message: &'a Message) -> Option<Self> {
         if message.service.is_some() {
             return None;
         }
         let video = message.media.as_ref().and_then(Video::from_media);
         let text = message.text.trim();
-        let bare_link = reel_link(text);
-        let link = bare_link.or_else(|| reel_links(message).next());
+        let bare_link = instagram_link(text);
+        let link = bare_link.or_else(|| instagram_links(message).next());
         if link.is_none() && video.is_none() {
             return None;
         }
@@ -67,8 +81,11 @@ impl<'a> Clip<'a> {
             .and_then(|media| media.thumbnail.as_ref())
             .or_else(|| {
                 let preview = message.link_preview.as_ref()?;
-                let shared = reel_link(&preview.url)?;
-                preview.image.as_ref().filter(|_| Some(shared) == link)
+                let shared = instagram_link(&preview.url)?;
+                preview
+                    .image
+                    .as_ref()
+                    .filter(|_| link.is_some_and(|link| link.same_target(shared)))
             })
             .map(|image| image.file_id)
             .filter(|id| *id > 0);
@@ -87,14 +104,11 @@ impl<'a> Clip<'a> {
     }
 
     pub fn can_play(self) -> bool {
-        self.has_video() || self.code().is_some()
+        self.has_video() || matches!(self.link, Some(InstagramLink::Reel(_)))
     }
 
     fn code(self) -> Option<&'a str> {
-        match self.link {
-            Some(ReelLink::Post(code)) => Some(code),
-            _ => None,
-        }
+        self.link.and_then(InstagramLink::code)
     }
 
     pub fn has_link(self) -> bool {
@@ -102,7 +116,11 @@ impl<'a> Clip<'a> {
     }
 
     pub fn label(self) -> &'static str {
-        if self.has_link() { "Reel" } else { "Video" }
+        match self.link {
+            Some(InstagramLink::Post { .. }) => "Post",
+            Some(_) => "Reel",
+            None => "Video",
+        }
     }
 }
 
@@ -134,7 +152,7 @@ struct Pending {
     work: Work,
 }
 
-pub struct Reels {
+pub struct SharedMedia {
     root: PathBuf,
     resolved: VecDeque<(String, Resolved)>,
     visible_code: Option<String>,
@@ -144,7 +162,7 @@ pub struct Reels {
     status: String,
 }
 
-impl Reels {
+impl SharedMedia {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
@@ -175,11 +193,11 @@ impl Reels {
             .find_map(|(key, value)| (key == code).then_some(*value))
     }
 
-    pub fn thumbnail(&mut self, clip: Clip<'_>) -> Option<i32> {
-        if clip.thumbnail.is_some() {
-            return clip.thumbnail;
+    pub fn thumbnail(&mut self, preview: MediaPreview<'_>) -> Option<i32> {
+        if preview.thumbnail.is_some() {
+            return preview.thumbnail;
         }
-        let code = clip.code()?;
+        let code = preview.code()?;
         if let Some(resolved) = self.resolved(code) {
             return resolved.thumbnail;
         }
@@ -198,14 +216,14 @@ impl Reels {
         Ok(())
     }
 
-    pub async fn open(&mut self, clip: Clip<'_>, helper: &mut Helper) -> io::Result<()> {
+    pub async fn open(&mut self, preview: MediaPreview<'_>, helper: &mut Helper) -> io::Result<()> {
         if self.external.is_some() {
             return Ok(());
         }
         if let Some(pending) = &mut self.pending {
             match &mut pending.work {
                 Work::Resolve { code, play }
-                    if clip.video.is_none() && Some(code.as_str()) == clip.code() =>
+                    if preview.video.is_none() && Some(code.as_str()) == preview.code() =>
                 {
                     *play = true;
                     self.status = "Finding reel…".into();
@@ -215,21 +233,24 @@ impl Reels {
                 _ => return Ok(()),
             }
         }
-        if let Some(video) = clip.video.or_else(|| self.resolved(clip.code()?)?.video) {
+        if let Some(video) = preview
+            .video
+            .or_else(|| self.resolved(preview.code()?)?.video)
+        {
             self.download_video(video, helper).await?;
-        } else if let Some(code) = clip.code() {
+        } else if let Some(code) = preview.code() {
             self.resolve(code.to_owned(), true, helper).await?;
         }
         Ok(())
     }
 
-    pub fn open_browser(&mut self, clip: Clip<'_>) {
-        if let Some(link) = clip.link
+    pub fn open_browser(&mut self, preview: MediaPreview<'_>) {
+        if let Some(link) = preview.link
             && self.external.is_none()
         {
             let url = match link {
-                ReelLink::Post(code) => format!("https://www.instagram.com/reel/{code}/"),
-                ReelLink::Share(url) => url.to_owned(),
+                InstagramLink::Reel(code) => format!("https://www.instagram.com/reel/{code}/"),
+                InstagramLink::Post { url, .. } | InstagramLink::ReelShare(url) => url.to_owned(),
             };
             let mut browser = Command::new("xdg-open");
             browser.arg(url);
@@ -487,7 +508,7 @@ fn video_command(path: &Path, audio: Option<&Path>) -> Command {
     command
 }
 
-fn reel_links(message: &Message) -> impl Iterator<Item = ReelLink<'_>> {
+fn instagram_links(message: &Message) -> impl Iterator<Item = InstagramLink<'_>> {
     message
         .link_preview
         .iter()
@@ -500,10 +521,10 @@ fn reel_links(message: &Message) -> impl Iterator<Item = ReelLink<'_>> {
                 .filter_map(|entity| entity.url.as_deref()),
         )
         .chain(message.text.split_whitespace())
-        .filter_map(reel_link)
+        .filter_map(instagram_link)
 }
 
-fn reel_link(url: &str) -> Option<ReelLink<'_>> {
+fn instagram_link(url: &str) -> Option<InstagramLink<'_>> {
     let trimmed = url.trim_matches(['(', ')', '[', ']', '<', '>', '"', '\'', ',', '.', '!']);
     if trimmed
         .chars()
@@ -536,16 +557,19 @@ fn reel_link(url: &str) -> Option<ReelLink<'_>> {
     } else {
         prefix
     };
-    (matches!(kind, "reel" | "reels")
-        && (1..=64).contains(&code.len())
-        && code
+    if !(1..=64).contains(&code.len())
+        || !code
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
-    .then_some(if prefix == "share/reel" {
-        ReelLink::Share(trimmed)
-    } else {
-        ReelLink::Post(code)
-    })
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return None;
+    }
+    match (prefix, kind) {
+        ("share/reel", _) => Some(InstagramLink::ReelShare(trimmed)),
+        (_, "reel" | "reels") => Some(InstagramLink::Reel(code)),
+        (_, "p") => Some(InstagramLink::Post { code, url: trimmed }),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -553,25 +577,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reel_links_accept_share_urls_and_reject_other_hosts_and_paths() {
+    fn instagram_links_accept_share_urls_and_reject_other_hosts_and_paths() {
         assert_eq!(
-            reel_link("(https://www.instagram.com/reel/Ab_c-1/?igsh=abc)"),
-            Some(ReelLink::Post("Ab_c-1"))
+            instagram_link("(https://www.instagram.com/reel/Ab_c-1/?igsh=abc)"),
+            Some(InstagramLink::Reel("Ab_c-1"))
         );
         assert_eq!(
-            reel_link("https://instagram.com/example.name/reels/ABC/#fragment"),
-            Some(ReelLink::Post("ABC"))
+            instagram_link("https://instagram.com/example.name/reels/ABC/#fragment"),
+            Some(InstagramLink::Reel("ABC"))
         );
         let share = "https://www.instagram.com/share/reel/BaC/?igsh=abc";
-        assert_eq!(reel_link(share), Some(ReelLink::Share(share)));
+        assert_eq!(instagram_link(share), Some(InstagramLink::ReelShare(share)));
+        let post = "https://www.instagram.com/p/Ab_c-1/?img_index=2";
+        assert_eq!(
+            instagram_link(post),
+            Some(InstagramLink::Post {
+                code: "Ab_c-1",
+                url: post
+            })
+        );
         for invalid in [
             "https://instagram.com.example.org/reel/Ab/",
             "https://instagram.com@other.example/reel/Ab/",
-            "https://instagram.com/p/Ab/",
+            "https://instagram.com/p/Ab/extra",
             "https://instagram.com/reel/Ab/extra",
             "https://instagram.com/reel/%2fetc",
         ] {
-            assert_eq!(reel_link(invalid), None);
+            assert_eq!(instagram_link(invalid), None);
         }
     }
 }

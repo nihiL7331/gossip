@@ -26,14 +26,14 @@ use crate::helper::{DownloadedFile, Helper, Message, Reply, local_file};
 
 pub const ROWS: u16 = 6;
 pub const MAX_COLUMNS: u16 = 26;
-pub const CLIP_ROWS: u16 = 8;
-const CLIP_COLUMNS: u16 = 18;
+pub const CARD_ROWS: u16 = 8;
+const CARD_COLUMNS: u16 = 18;
 const CACHE_SIZE: usize = 8;
 const FAILED_LIMIT: usize = 96;
 const FILE_LIMIT: u64 = 20 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(45);
 
-pub struct ClipFrame<'a> {
+pub struct PreviewCard<'a> {
     pub row: u16,
     pub skipped: u16,
     pub outgoing: bool,
@@ -142,14 +142,14 @@ impl Photos {
         self.picker.is_some()
     }
 
-    pub fn draw_clip(
+    pub fn draw_card(
         &mut self,
         frame: &mut Frame<'_>,
         area: Rect,
         thumbnail: Option<i32>,
-        clip: ClipFrame<'_>,
+        clip: PreviewCard<'_>,
     ) {
-        let ClipFrame {
+        let PreviewCard {
             row,
             skipped,
             outgoing,
@@ -157,13 +157,13 @@ impl Photos {
             title,
             caption,
         } = clip;
-        let width = area.width.min(CLIP_COLUMNS);
+        let width = area.width.min(CARD_COLUMNS);
         let x = if outgoing {
             area.right() - width
         } else {
             area.x
         };
-        let height = (CLIP_ROWS - skipped).min(area.height - row);
+        let height = (CARD_ROWS - skipped).min(area.height - row);
         let y = area.y + row;
         let border = if selected {
             Style::new().fg(Color::Black).bg(Color::Cyan)
@@ -178,7 +178,7 @@ impl Photos {
             let line = if at == 0 {
                 let title = if title.len() <= inside { title } else { "" };
                 Line::styled(format!("┌{:─^inside$}┐", title), border)
-            } else if at == CLIP_ROWS - 1 {
+            } else if at == CARD_ROWS - 1 {
                 Line::styled(format!("└{}┘", "─".repeat(inside)), border)
             } else {
                 if width > 1 {
@@ -199,7 +199,7 @@ impl Photos {
             y + u16::from(skipped == 0),
             inside as u16,
             height
-                .saturating_sub(u16::from(skipped == 0) + u16::from(skipped + height == CLIP_ROWS)),
+                .saturating_sub(u16::from(skipped == 0) + u16::from(skipped + height == CARD_ROWS)),
         );
         let top = 1_i16 - skipped as i16 - i16::from(skipped == 0);
         if let Some(id) = thumbnail
@@ -208,13 +208,13 @@ impl Photos {
                 inner,
                 id,
                 top,
-                Size::new(inside as u16, CLIP_ROWS - 2),
+                Size::new(inside as u16, CARD_ROWS - 2),
                 Alignment::Center,
             )
         {
             return;
         }
-        let label_row = CLIP_ROWS / 2;
+        let label_row = CARD_ROWS / 2;
         if (skipped..skipped + height).contains(&label_row) {
             let label = if let Some(id) = thumbnail {
                 self.label(id)
