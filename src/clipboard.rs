@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use image::{ImageFormat, ImageReader};
+use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 use serde::Serialize;
 use tempfile::NamedTempFile;
 use tokio::{io::AsyncReadExt, process::Command, task::JoinHandle, time::timeout};
@@ -33,11 +33,12 @@ pub struct Attachment {
     // with the draft so a failed send can be retried.
     _file: NamedTempFile,
     pub upload: UploadFile,
+    pub preview: Option<DynamicImage>,
 }
 
 #[derive(Serialize)]
 pub struct UploadFile {
-    path: String,
+    pub path: String,
     dev: u64,
     ino: u64,
     size: u64,
@@ -188,6 +189,13 @@ fn stage_image(bytes: &[u8]) -> Result<Attachment, String> {
     ImageReader::with_format(Cursor::new(bytes), format)
         .into_dimensions()
         .map_err(|_| "Clipboard image is damaged".to_owned())?;
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(48 * 1024 * 1024);
+    reader.limits(limits);
+    let preview = reader.decode().ok().map(|image| image.thumbnail(128, 128));
 
     let stage_error = |error| format!("Could not stage clipboard image: {error}");
     let mut file = tempfile::Builder::new()
@@ -236,6 +244,7 @@ fn stage_image(bytes: &[u8]) -> Result<Attachment, String> {
     Ok(Attachment {
         _file: file,
         upload,
+        preview,
     })
 }
 

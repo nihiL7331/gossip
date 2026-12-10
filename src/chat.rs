@@ -316,10 +316,7 @@ async fn run(
                     && composer.sending.is_none()
                 {
                     match pasted {
-                        Ok(Paste::Image(attachment)) => {
-                            composer.attachment = Some(attachment);
-                            composer.error = None;
-                        }
+                        Ok(Paste::Image(attachment)) => composer.attach(attachment),
                         Ok(Paste::Text(text)) => composer.paste(&text),
                         Err(error) => composer.error = Some(error),
                     }
@@ -1145,12 +1142,12 @@ impl Chat {
             return Ok(());
         };
         let reply_to = composer.reply_to.as_ref().map(|reply| reply.message_id);
-        let id = if let Some(attachment) = &composer.attachment {
+        let id = if let Some(attachment) = composer.attachments.front() {
             // Instagram sends captions as a separate message. Wait for the
             // image before sending the draft so retrying the text can't resend it.
-            let caption = composer
-                .message()
-                .filter(|_| conversation.network != Network::Instagram);
+            let caption = composer.message().filter(|_| {
+                composer.attachments.len() == 1 && conversation.network != Network::Instagram
+            });
             helper.request("send_files", json!({
                 "chat_id": room, "files": [&attachment.upload], "caption": caption, "reply_to": reply_to,
             })).await?
@@ -1172,26 +1169,28 @@ impl Chat {
     }
 
     fn finish_sent(&mut self, chat_id: i64, old_id: i64, message: Message) -> bool {
-        let mut send_caption = false;
+        let mut send_more = false;
         if let Some(composer) = self.composers.get_mut(&chat_id)
             && composer.sending == Some(Send::Message(old_id))
         {
             composer.sending = None;
             composer.reply_to = None;
-            send_caption = composer.attachment.take().is_some()
-                && composer.message().is_some()
-                && self
-                    .rooms
-                    .iter()
-                    .any(|room| room.id == chat_id && room.network == Network::Instagram);
-            if !send_caption {
+            let sent_image = composer.attachments.pop_front().is_some();
+            send_more = !composer.attachments.is_empty()
+                || (sent_image
+                    && composer.message().is_some()
+                    && self
+                        .rooms
+                        .iter()
+                        .any(|room| room.id == chat_id && room.network == Network::Instagram));
+            if !send_more {
                 self.composers.remove(&chat_id);
             }
         }
         if Some(chat_id) == self.timeline {
             self.history.insert_live(message);
         }
-        send_caption
+        send_more
     }
 
     fn send_reply(&mut self, reply: helper::Reply) -> bool {
@@ -1396,10 +1395,11 @@ impl Chat {
         let restore = &self.history_restore;
         let composer_height = if restore.pin.is_some() {
             conversation.height.min(3)
-        } else if has_reply && conversation.height >= 7 {
-            4
         } else if room.is_some() && conversation.height >= 6 {
-            3
+            let wanted = 3
+                + u16::from(has_reply)
+                + 2 * u16::from(composer.is_some_and(|draft| !draft.attachments.is_empty()));
+            wanted.min(conversation.height - 3)
         } else {
             0
         };
@@ -1662,6 +1662,7 @@ impl Chat {
                     frame,
                     input,
                     self.editing && focused.is_none(),
+                    photos,
                 );
             }
         }
@@ -1711,8 +1712,8 @@ impl Chat {
             } else {
                 "Start of available history   PgDn Newer   End Latest   n/N Unread"
             }
-        } else if self.editing && composer.is_some_and(|draft| draft.attachment.is_some()) {
-            "↑ Messages   Enter Send   Ctrl+X Remove image   Ctrl+V Paste   Esc Chats"
+        } else if self.editing && composer.is_some_and(|draft| !draft.attachments.is_empty()) {
+            "↑ Messages   Enter Send   Ctrl+X Remove last image   Ctrl+V Paste   Esc Chats"
         } else if self.editing && has_reply {
             "↑ Messages   Enter Send   Ctrl+V Paste   Ctrl+R Clear reply   Esc Chats"
         } else if self.editing {

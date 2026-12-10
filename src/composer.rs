@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
@@ -8,9 +10,10 @@ use ratatui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::clipboard::Attachment;
+use crate::{clipboard::Attachment, photos::Photos};
 
 const SEND_LIMIT: usize = 64 * 1024;
+const MAX_IMAGES: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Send {
@@ -30,7 +33,7 @@ pub struct Composer {
     pub sending: Option<Send>,
     pub error: Option<String>,
     pub reply_to: Option<ReplyTarget>,
-    pub attachment: Option<Attachment>,
+    pub attachments: VecDeque<Attachment>,
 }
 
 impl Composer {
@@ -44,7 +47,7 @@ impl Composer {
                 self.error = None;
             }
             KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if self.attachment.take().is_some() {
+                if self.attachments.pop_back().is_some() {
                     self.error = None;
                 }
             }
@@ -87,20 +90,29 @@ impl Composer {
         (self.sending.is_none() && !self.text.trim().is_empty()).then_some(self.text.as_str())
     }
 
+    pub fn attach(&mut self, attachment: Attachment) {
+        if self.attachments.len() == MAX_IMAGES {
+            self.error = Some(format!("Attach up to {MAX_IMAGES} images at a time"));
+            return;
+        }
+        self.attachments.push_back(attachment);
+        self.error = None;
+    }
+
     pub fn fail(&mut self, error: String) {
         self.sending = None;
         self.error = Some(error);
     }
 
-    pub fn draw(&self, frame: &mut Frame<'_>, area: Rect, editing: bool) {
+    pub fn draw(&self, frame: &mut Frame<'_>, area: Rect, editing: bool, photos: &mut Photos) {
         let title = if self.sending.is_some() {
-            " Sending… "
-        } else if self.attachment.is_some() {
-            " Image attached "
+            " Sending… ".into()
+        } else if !self.attachments.is_empty() {
+            format!(" Attached images ({}) ", self.attachments.len())
         } else if self.reply_to.is_some() {
-            " Reply "
+            " Reply ".into()
         } else {
-            " Message "
+            " Message ".into()
         };
         let block = Block::bordered().title(title);
         let mut inner = block.inner(area);
@@ -119,8 +131,17 @@ impl Composer {
             inner.y += 1;
             inner.height -= 1;
         }
+        if !self.attachments.is_empty() && inner.height >= 3 {
+            photos.draw_draft_images(
+                frame,
+                Rect::new(inner.x, inner.y, inner.width, 2),
+                &self.attachments,
+            );
+            inner.y += 2;
+            inner.height -= 2;
+        }
 
-        if self.text.is_empty() && self.attachment.is_none() && !editing {
+        if self.text.is_empty() && self.attachments.is_empty() && !editing {
             frame.render_widget(Paragraph::new("Press Enter to write"), inner);
             return;
         }

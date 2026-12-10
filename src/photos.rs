@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::File,
     future,
     io::BufReader,
@@ -23,7 +23,10 @@ use ratatui_image::{
 use serde_json::json;
 use tokio::{task::JoinHandle, time::Instant};
 
-use crate::helper::{DownloadedFile, Helper, Media, Message, Reply, local_file};
+use crate::{
+    clipboard::Attachment,
+    helper::{DownloadedFile, Helper, Media, Message, Reply, local_file},
+};
 
 pub const CARD_ROWS: u16 = 8;
 pub const CARD_COLUMNS: u16 = 18;
@@ -113,6 +116,7 @@ pub struct Photos {
     visible: Vec<i32>,
     fullscreen: Option<i32>,
     previews: HashMap<i32, Preview>,
+    drafts: HashMap<String, SlicedProtocol>,
     failed: HashSet<i32>,
     download: Option<Download>,
     decoding: Option<(ImageRequest, JoinHandle<Option<DynamicImage>>)>,
@@ -127,6 +131,7 @@ impl Photos {
             visible: Vec::new(),
             fullscreen: None,
             previews: HashMap::new(),
+            drafts: HashMap::new(),
             failed: HashSet::new(),
             download: None,
             decoding: None,
@@ -171,6 +176,52 @@ impl Photos {
                 alignment: Alignment::Center,
             },
         );
+    }
+
+    pub fn draw_draft_images(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        images: &VecDeque<Attachment>,
+    ) {
+        const WIDTH: u16 = 8;
+        let visible = usize::from(area.width / (WIDTH + 1));
+        let skip = images.len().saturating_sub(visible);
+        self.drafts.retain(|path, _| {
+            images
+                .iter()
+                .skip(skip)
+                .any(|image| image.upload.path == *path)
+        });
+        for (index, image) in images.iter().enumerate().skip(skip) {
+            let tile = Rect::new(
+                area.x + (index - skip) as u16 * (WIDTH + 1),
+                area.y,
+                WIDTH,
+                area.height,
+            );
+            let path = &image.upload.path;
+            if !self.drafts.contains_key(path)
+                && let (Some(picker), Some(preview)) = (&self.picker, &image.preview)
+                && let Ok(protocol) = SlicedProtocol::new_with_resize(
+                    picker,
+                    preview.clone(),
+                    tile.as_size(),
+                    Resize::default(),
+                )
+            {
+                self.drafts.insert(path.clone(), protocol);
+            }
+            if let Some(protocol) = self.drafts.get(path) {
+                let center = tile.width.saturating_sub(protocol.size().width) / 2;
+                frame.render_widget(
+                    SlicedImage::new(protocol, SignedPosition::from((center as i16, 0))),
+                    tile,
+                );
+            } else {
+                frame.render_widget(Paragraph::new(format!("Image {}", index + 1)), tile);
+            }
+        }
     }
 
     pub fn post_file_id(media: &Media) -> Option<i32> {
@@ -256,6 +307,7 @@ impl Photos {
     }
 
     pub fn reset_protocols(&mut self) {
+        self.drafts.clear();
         for preview in self.previews.values_mut() {
             preview.protocol = None;
         }
