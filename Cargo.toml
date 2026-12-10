@@ -21,3 +21,4 @@ unicode-segmentation = "1"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["event"] }
+tokio = { version = "1", features = ["net"] }

@@ -39,6 +39,7 @@ use crate::{
     history::{History, LinePosition, Page},
     photos::{self, PhotoFiles, Photos},
     shared_media::{MediaPreview, SharedMedia},
+    voice::{PROGRESS_STEPS, VoiceProgress},
 };
 
 const BROWSE_CONTROLS: &str =
@@ -240,7 +241,7 @@ async fn run(
                 }
             },
             () = photos.decoded() => {},
-            () = shared_media.finished() => {},
+            () = shared_media.player_event() => {},
             () = wait_for_deadline(photo_deadline) => photos.fail_download(),
             () = wait_for_deadline(media_deadline) => shared_media.timeout(helper).await?,
             event = keys.next() => match event.transpose()? {
@@ -573,6 +574,8 @@ impl Chat {
             }
             (None, KeyCode::Esc) => self.clear_message_focus(),
             (None, KeyCode::Char('s')) => shared_media.stop_voice().await,
+            (None, KeyCode::Char('+' | '=')) => shared_media.change_voice_speed(1).await,
+            (None, KeyCode::Char('-')) => shared_media.change_voice_speed(-1).await,
             (Some(MessageAction::ConfirmDelete), KeyCode::Esc) => {
                 self.set_message_action(Some(MessageAction::Delete));
             }
@@ -658,14 +661,16 @@ impl Chat {
                 self.set_message_action(None);
             }
             (Some(MessageAction::Listen), KeyCode::Enter) if pressed => {
-                if let Some(file) = self
+                if let Some(media) = self
                     .history
                     .messages
                     .get(&id)
                     .and_then(|message| message.media.as_ref())
-                    .and_then(Media::audio_file)
+                    && let Some(file) = media.audio_file()
                 {
-                    shared_media.listen(file, helper).await?;
+                    shared_media
+                        .listen(id, file, media.duration, helper)
+                        .await?;
                 }
                 self.set_message_action(None);
             }
@@ -1224,6 +1229,7 @@ impl Chat {
         frame.render_widget(block, timeline);
         let loading = self.history.queued.or(self.pending_page());
         let focused = self.message_focus.as_ref().map(|focus| focus.id);
+        let voice = shared_media.voice_progress();
         if inner.width > 0 && inner.height > 0 {
             let rows = match room {
                 Some(room) if !self.history.messages.is_empty() => {
@@ -1288,6 +1294,22 @@ impl Chat {
                                 )
                             }));
                             reaction_row += usize::from(photos::CARD_ROWS);
+                        }
+                        if let Some(progress) =
+                            voice.filter(|progress| progress.message_id == message.id)
+                        {
+                            lines.push((
+                                LinePosition {
+                                    message: message.id,
+                                    row: reaction_row,
+                                },
+                                TimelineRow::Text(voice_progress_line(
+                                    progress,
+                                    inner.width,
+                                    message.outgoing,
+                                )),
+                            ));
+                            reaction_row += 1;
                         }
                         lines.extend(
                             reaction_lines(message, usize::from(inner.width))
@@ -1650,6 +1672,44 @@ fn media_label(media: &Media, limit: usize) -> String {
     format!("[{}]", clean(&media.kind, limit, false))
 }
 
+fn media_clock(seconds: u32) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn voice_progress_line(progress: VoiceProgress, width: u16, outgoing: bool) -> Line<'static> {
+    let total = if progress.duration == 0 {
+        "--:--".into()
+    } else {
+        media_clock(progress.duration)
+    };
+    let label = format!(
+        "{}/{}  {}",
+        media_clock(progress.elapsed),
+        total,
+        progress.speed
+    );
+    let steps = usize::from(PROGRESS_STEPS);
+    let bar_width = usize::from(width)
+        .saturating_sub(label.chars().count() + 1)
+        .min(steps);
+    let mut spans = Vec::new();
+    if let Some(filled) = progress.filled.filter(|_| bar_width > 0) {
+        let filled = usize::from(filled) * bar_width / steps;
+        spans.push(Span::styled(
+            "━".repeat(filled),
+            Style::new().fg(Color::Cyan),
+        ));
+        spans.push(Span::styled("─".repeat(bar_width - filled), Modifier::DIM));
+        spans.push(Span::raw(" "));
+    }
+    spans.push(Span::raw(label));
+    Line::from(spans).alignment(if outgoing {
+        Alignment::Right
+    } else {
+        Alignment::Left
+    })
+}
+
 fn wrap_lines(text: &str, width: usize) -> Vec<Line<'static>> {
     textwrap::wrap(text, width)
         .into_iter()
@@ -1977,6 +2037,22 @@ mod tests {
             .unwrap()
             .view_once = true;
         assert!(!chat.message_actions(20).contains(&MessageAction::Listen));
+    }
+
+    #[test]
+    fn voice_progress_shows_elapsed_time_and_speed_with_or_without_room_for_a_bar() {
+        let progress = VoiceProgress {
+            message_id: 20,
+            elapsed: 5,
+            duration: 10,
+            filled: Some(PROGRESS_STEPS / 2),
+            speed: "1.5×",
+        };
+        let line = voice_progress_line(progress, 40, true);
+        assert_eq!(line.alignment, Some(Alignment::Right));
+        assert_eq!(line.to_string(), "━━━━━━────── 0:05/0:10  1.5×");
+        let line = voice_progress_line(progress, 15, false);
+        assert_eq!(line.to_string(), "0:05/0:10  1.5×");
     }
 
     #[test]

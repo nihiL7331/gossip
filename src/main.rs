@@ -5,6 +5,7 @@ mod helper;
 mod history;
 mod photos;
 mod shared_media;
+mod voice;
 
 use std::{env, error::Error, io::IsTerminal};
 

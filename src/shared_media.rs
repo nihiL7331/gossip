@@ -22,6 +22,10 @@ use tokio::{
     time::Instant,
 };
 
+#[cfg(unix)]
+use crate::voice::VoicePlayer;
+use crate::voice::VoiceProgress;
+
 use crate::{
     helper::{DownloadedFile, Helper, Media, Message, Reply, clean, local_file},
     photos::{PhotoFiles, Photos},
@@ -218,7 +222,7 @@ enum External {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AudioKind {
     Post,
-    VoiceMessage,
+    VoiceMessage { id: i64, duration: u32 },
 }
 
 pub struct Playback {
@@ -251,6 +255,8 @@ pub struct SharedMedia {
     instagram_ready: bool,
     pending: Option<Pending>,
     external: Option<(Child, External)>,
+    #[cfg(unix)]
+    voice: Option<VoicePlayer>,
     playback: Option<Playback>,
     viewer: Option<Viewer>,
     status: String,
@@ -265,6 +271,8 @@ impl SharedMedia {
             instagram_ready: false,
             pending: None,
             external: None,
+            #[cfg(unix)]
+            voice: None,
             playback: None,
             viewer: None,
             status: String::new(),
@@ -457,6 +465,7 @@ impl SharedMedia {
                     .is_none_or(|(_, kind)| *kind == External::Audio(AudioKind::Post)) =>
             {
                 let mut browser = Command::new("xdg-open");
+                browser.stdin(Stdio::null());
                 browser.arg(&viewer.url);
                 self.stop_audio().await;
                 self.launch(browser, External::Browser);
@@ -570,7 +579,7 @@ impl SharedMedia {
                 InstagramLink::Post { url, .. } | InstagramLink::ReelShare(url) => url.to_owned(),
             };
             let mut browser = Command::new("xdg-open");
-            browser.arg(url);
+            browser.stdin(Stdio::null()).arg(url);
             self.launch(browser, External::Browser);
         }
     }
@@ -709,18 +718,7 @@ impl SharedMedia {
             Work::Audio {
                 video, in_terminal, ..
             } => self.play(video, Some(path), in_terminal),
-            Work::Listen { kind, .. } => {
-                let mut player = mpv_command();
-                player.args([
-                    "--terminal=no",
-                    "--no-video",
-                    "--force-window=no",
-                    "--audio-display=no",
-                    "--",
-                ]);
-                player.arg(path);
-                self.launch(player, External::Audio(kind));
-            }
+            Work::Listen { kind, .. } => self.play_audio(&path, kind).await,
             Work::Resolve { .. } => unreachable!("only a download matches a file event"),
         }
         Ok(true)
@@ -778,14 +776,20 @@ impl SharedMedia {
         Ok(())
     }
 
-    pub async fn listen(&mut self, file: i32, helper: &mut Helper) -> io::Result<()> {
+    pub async fn listen(
+        &mut self,
+        id: i64,
+        file: i32,
+        duration: u32,
+        helper: &mut Helper,
+    ) -> io::Result<()> {
         self.stop_voice().await;
         if self.external.is_some() {
             self.status = "Close the current player before listening".into();
             return Ok(());
         }
         self.cancel(helper).await?;
-        self.download_audio(file, AudioKind::VoiceMessage, helper)
+        self.download_audio(file, AudioKind::VoiceMessage { id, duration }, helper)
             .await
     }
 
@@ -794,17 +798,68 @@ impl SharedMedia {
             matches!(
                 pending.work,
                 Work::Listen {
-                    kind: AudioKind::VoiceMessage,
+                    kind: AudioKind::VoiceMessage { .. },
                     ..
                 }
             )
-        }) || self
-            .external
-            .as_ref()
-            .is_some_and(|(_, kind)| *kind == External::Audio(AudioKind::VoiceMessage))
-        {
+        }) || self.external.as_ref().is_some_and(|(_, kind)| {
+            matches!(kind, External::Audio(AudioKind::VoiceMessage { .. }))
+        }) {
             self.stop_audio().await;
             self.status.clear();
+        }
+    }
+
+    pub fn voice_progress(&self) -> Option<VoiceProgress> {
+        #[cfg(unix)]
+        {
+            self.voice.as_ref().map(VoicePlayer::progress)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    pub async fn change_voice_speed(&mut self, step: isize) {
+        #[cfg(unix)]
+        if let Some(voice) = &mut self.voice
+            && voice.change_speed(step).await.is_err()
+        {
+            self.status = "Could not change playback speed   s Stop".into();
+        }
+        #[cfg(not(unix))]
+        let _ = step;
+    }
+
+    async fn play_audio(&mut self, path: &Path, kind: AudioKind) {
+        let mut player = mpv_command();
+        player.args([
+            "--terminal=no",
+            "--no-video",
+            "--force-window=no",
+            "--audio-display=no",
+        ]);
+        #[cfg(unix)]
+        let voice = if let AudioKind::VoiceMessage { id, duration } = kind {
+            match VoicePlayer::prepare(id, duration).await {
+                Ok((voice, input)) => {
+                    player.arg("--input-ipc-client=fd://0").stdin(input);
+                    Some(voice)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        player.arg("--").arg(path);
+        self.launch(player, External::Audio(kind));
+        #[cfg(unix)]
+        if self.external.is_some() {
+            if voice.is_some() {
+                self.status = "Playing audio   +/− Speed   s Stop   Esc Write".into();
+            }
+            self.voice = voice;
         }
     }
 
@@ -833,7 +888,7 @@ impl SharedMedia {
             .await?;
         let status = match kind {
             AudioKind::Post => "Loading post audio…   Esc Chat",
-            AudioKind::VoiceMessage => "Loading audio…   s Stop   Esc Write",
+            AudioKind::VoiceMessage { .. } => "Loading audio…   s Stop   Esc Write",
         };
         self.set_pending(id, Work::Listen { file, kind }, status);
         Ok(())
@@ -853,6 +908,10 @@ impl SharedMedia {
             .is_some_and(|(_, kind)| matches!(kind, External::Audio(_)))
             && let Some((mut player, _)) = self.external.take()
         {
+            #[cfg(unix)]
+            {
+                self.voice = None;
+            }
             let _ = player.kill().await;
         }
     }
@@ -900,7 +959,6 @@ impl SharedMedia {
             "mpv"
         };
         match command
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(kind != External::Browser)
@@ -912,7 +970,7 @@ impl SharedMedia {
                     External::Video => "Playing in mpv",
                     External::Browser => "Opening Instagram…",
                     External::Audio(AudioKind::Post) => "",
-                    External::Audio(AudioKind::VoiceMessage) => {
+                    External::Audio(AudioKind::VoiceMessage { .. }) => {
                         "Playing audio   s Stop   Esc Write"
                     }
                 }
@@ -925,17 +983,31 @@ impl SharedMedia {
         }
     }
 
-    pub async fn finished(&mut self) {
+    pub async fn player_event(&mut self) {
         let Some((child, kind)) = &mut self.external else {
             return future::pending().await;
         };
+        #[cfg(unix)]
+        let result = if let Some(voice) = &mut self.voice {
+            tokio::select! {
+                result = child.wait() => result,
+                () = voice.changed() => return,
+            }
+        } else {
+            child.wait().await
+        };
+        #[cfg(not(unix))]
         let result = child.wait().await;
+        #[cfg(unix)]
+        {
+            self.voice = None;
+        }
         let kind = *kind;
         self.external = None;
         self.status = match (result.is_ok_and(|status| status.success()), kind) {
             (true, _) | (_, External::Audio(AudioKind::Post)) => String::new(),
             (false, External::Video) => "mpv could not play this video".into(),
-            (false, External::Audio(AudioKind::VoiceMessage)) => {
+            (false, External::Audio(AudioKind::VoiceMessage { .. })) => {
                 "mpv could not play this audio".into()
             }
             (false, External::Browser) => "Could not open Instagram in the browser".into(),
@@ -975,7 +1047,7 @@ fn shared_slide(url: &str) -> usize {
 
 fn mpv_command() -> Command {
     let mut command = Command::new("mpv");
-    command.args([
+    command.stdin(Stdio::null()).args([
         "--no-config",
         "--load-scripts=no",
         "--ytdl=no",
