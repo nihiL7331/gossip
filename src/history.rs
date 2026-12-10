@@ -160,6 +160,19 @@ impl History {
         self.at_start = false;
     }
 
+    pub fn reopen_older(&mut self) {
+        self.error = None;
+        self.at_start = false;
+        if self.messages.is_empty() {
+            self.queued = Some(Page::Latest);
+        } else if !self.has_older {
+            self.has_older = true;
+            if self.viewport.at_top {
+                self.request_more(true, false);
+            }
+        }
+    }
+
     pub fn accept_page(&mut self, room: i64, page: Page, response: HistoryPage) {
         let previous_count = self.messages.len();
         for message in response.messages {
@@ -372,6 +385,25 @@ mod tests {
         assert_eq!(first_visible(&mut history, 3), Some(5));
         history.scroll(true, false);
         assert_eq!(first_visible(&mut history, 3), Some(2));
+    }
+
+    #[test]
+    fn unlocking_a_backup_reopens_the_start_of_an_already_loaded_timeline() {
+        let mut history = History {
+            queued: None,
+            ..History::default()
+        };
+        history.accept_page(1, Page::Latest, page(5..=6, false));
+        assert_eq!(first_visible(&mut history, 2), Some(5));
+        history.scroll(true, false);
+        assert!(history.at_start);
+
+        history.reopen_older();
+        assert!(!history.at_start);
+        assert!(history.queued.take() == Some(Page::Before(5)));
+        history.accept_page(1, Page::Before(5), page(1..=4, false));
+        assert_eq!(first_visible(&mut history, 2), Some(5));
+        assert_eq!(history.messages.len(), 6);
     }
 
     #[test]

@@ -33,8 +33,8 @@ use crate::{
     clipboard::{Clipboard, Paste},
     composer::{Composer, ReplyTarget, Send},
     helper::{
-        self, AccountState, Conversation, ConversationKind, Helper, Media, Message, MessageReply,
-        MessageState, Network, clean,
+        self, AccountState, BackupState, Conversation, ConversationKind, Helper, Media, Message,
+        MessageReply, MessageState, Network, clean,
     },
     history::{History, LinePosition, Page},
     photos::{self, ImageFiles, Photos},
@@ -70,6 +70,86 @@ struct HistoryRequest {
     id: u64,
     room: i64,
     page: Page,
+}
+
+#[derive(Default)]
+struct HistoryRestore {
+    state: Option<BackupState>,
+    attempts_left: Option<u32>,
+    pin: Option<String>,
+    request: Option<u64>,
+    feedback: Option<String>,
+    refresh_room: Option<i64>,
+}
+
+impl HistoryRestore {
+    fn can_enter_pin(&self) -> bool {
+        matches!(self.state, Some(BackupState::Locked | BackupState::Unknown))
+            && self.attempts_left != Some(0)
+    }
+
+    async fn key(&mut self, key: KeyEvent, helper: &mut Helper) -> io::Result<()> {
+        if key.code == KeyCode::Esc {
+            self.pin = None;
+            self.feedback = None;
+            return Ok(());
+        }
+        if self.request.is_some() || !self.can_enter_pin() {
+            return Ok(());
+        }
+        let Some(pin) = &mut self.pin else {
+            return Ok(());
+        };
+        match key.code {
+            KeyCode::Char(digit)
+                if digit.is_ascii_digit() && key.modifiers.is_empty() && pin.len() < 6 =>
+            {
+                pin.push(digit);
+            }
+            KeyCode::Backspace => {
+                pin.pop();
+            }
+            KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                if pin.len() == 6 {
+                    let digits = std::mem::take(pin);
+                    self.feedback = None;
+                    self.request = Some(
+                        helper
+                            .request(
+                                "restore_history",
+                                json!({"network": "messenger", "pin": digits}),
+                            )
+                            .await?,
+                    );
+                } else {
+                    self.feedback = Some("Enter all six digits of your Messenger PIN".into());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, error: Option<helper::ReplyError>) {
+        self.request = None;
+        self.feedback = Some(match error {
+            Some(error) => {
+                match error.code.as_str() {
+                    "pin_locked" => self.attempts_left = Some(0),
+                    "not_found" => {
+                        self.state = Some(BackupState::None);
+                        self.pin = None;
+                    }
+                    _ => {}
+                }
+                clean(&error.message, 255, false)
+            }
+            None => {
+                self.pin = None;
+                "Messenger history restored   PgUp Older messages".into()
+            }
+        });
+    }
 }
 
 enum TimelineRow {
@@ -112,6 +192,7 @@ struct Chat {
     selected: ListState,
     timeline: Option<i64>,
     history: History,
+    history_restore: HistoryRestore,
     users: HashMap<i64, String>,
     history_request: Option<HistoryRequest>,
     status: String,
@@ -254,9 +335,14 @@ async fn run(
                         if key.kind == KeyEventKind::Press || key.code != KeyCode::Enter {
                             shared_media.viewer_key(key.code, chat.terminal_video(), helper).await?;
                         }
+                    } else if chat.history_restore.pin.is_some() {
+                        chat.history_restore.key(key, helper).await?;
                     } else if chat.message_focus.is_some() {
                         chat.message_key(key, helper, &mut shared_media).await?;
                     } else if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                        if chat.history_restore.request.is_none() {
+                            chat.history_restore.feedback = None;
+                        }
                         chat.history.scroll(key.code == KeyCode::PageUp, chat.history_request.is_some());
                     } else if key.code == KeyCode::End
                         && (!chat.editing || key.modifiers.contains(KeyModifiers::CONTROL))
@@ -295,6 +381,8 @@ async fn run(
                             KeyCode::Char('q') => return Ok(()),
                             KeyCode::Up | KeyCode::Char('k') => chat.select_room(-1),
                             KeyCode::Down | KeyCode::Char('j') => chat.select_room(1),
+                            KeyCode::Char('r') if key.kind == KeyEventKind::Press
+                                && chat.in_encrypted_messenger_room() => chat.open_history_restore(),
                             KeyCode::Char('n' | 'N') if key.kind == KeyEventKind::Press => {
                                 chat.select_unread(key.code == KeyCode::Char('N'));
                             }
@@ -306,7 +394,8 @@ async fn run(
                         }
                     }
                 }
-                Some(Event::Paste(text)) if chat.editing && chat.message_focus.is_none() => {
+                Some(Event::Paste(text)) if chat.editing && chat.message_focus.is_none()
+                    && chat.history_restore.pin.is_none() => {
                     if let Some(room) = chat.timeline {
                         chat.composers.entry(room).or_default().paste(&text);
                     }
@@ -331,6 +420,8 @@ async fn run(
                     accounts[index] = state;
                     if network == Network::Instagram {
                         shared_media.set_instagram_ready(matches!(state, AccountState::Ready));
+                    } else if matches!(state, AccountState::LoggedOut) {
+                        chat.history_restore = HistoryRestore::default();
                     }
                     match state {
                         AccountState::Ready if !was_ready => {
@@ -373,6 +464,8 @@ async fn run(
                     if chat.history_request.as_ref().is_some_and(|request| request.id == reply.id) {
                         let request = chat.history_request.take().expect("matched history request");
                         chat.finish_history(request, reply);
+                    } else if chat.history_restore.request == Some(reply.id) {
+                        chat.history_restore.finish(reply.error);
                     } else if login || rooms {
                         if let Some(error) = reply.error {
                             chat.status = clean(&error.message, 255, false);
@@ -418,11 +511,15 @@ async fn run(
         }
         if let Some(room) = selected
             && chat.history_request.is_none()
-            && let Some(page) = chat.history.queued.take()
         {
-            let id = helper.request("history", page.params(room)).await?;
-            chat.history.start_request();
-            chat.history_request = Some(HistoryRequest { id, room, page });
+            if chat.history_restore.refresh_room.take() == Some(room) {
+                chat.history.reopen_older();
+            }
+            if let Some(page) = chat.history.queued.take() {
+                let id = helper.request("history", page.params(room)).await?;
+                chat.history.start_request();
+                chat.history_request = Some(HistoryRequest { id, room, page });
+            }
         }
         terminal.draw(|frame| chat.draw(frame, &mut photos, &mut shared_media, &clipboard))?;
         photos.request_visible(helper).await?;
@@ -483,6 +580,8 @@ impl Chat {
         self.editing = false;
         self.message_focus = None;
         self.history = History::default();
+        self.history_restore.feedback = None;
+        self.history_restore.pin = None;
     }
 
     fn focus_visible_message(&mut self) {
@@ -850,6 +949,29 @@ impl Chat {
             .and_then(|id| self.rooms.iter().find(|room| room.id == id))
     }
 
+    fn in_encrypted_messenger_room(&self) -> bool {
+        self.current_room()
+            .is_some_and(|room| room.network == Network::Messenger && room.encrypted)
+    }
+
+    fn open_history_restore(&mut self) {
+        let restore = &mut self.history_restore;
+        restore.feedback = match restore.state {
+            Some(BackupState::None) => Some("Messenger has no PIN backup for this account".into()),
+            Some(BackupState::Restored) => {
+                Some("Messenger history restored   PgUp Older messages".into())
+            }
+            None => Some("Waiting for Messenger’s encrypted backup status".into()),
+            _ if restore.attempts_left == Some(0) => {
+                Some("Messenger has locked the backup after too many PIN attempts".into())
+            }
+            _ => {
+                restore.pin = Some(String::new());
+                None
+            }
+        };
+    }
+
     fn pending_page(&self) -> Option<Page> {
         self.history_request
             .as_ref()
@@ -864,6 +986,23 @@ impl Chat {
 
     fn update(&mut self, event: helper::Event) -> bool {
         match event {
+            helper::Event::EncryptedHistory {
+                network: Network::Messenger,
+                state,
+                attempts_left,
+            } => {
+                let encrypted_room = self.timeline.filter(|_| self.in_encrypted_messenger_room());
+                let restore = &mut self.history_restore;
+                if state == BackupState::Restored && restore.state != Some(state) {
+                    restore.refresh_room = encrypted_room;
+                }
+                restore.state = Some(state);
+                restore.attempts_left = attempts_left;
+                if restore.pin.is_some() && restore.request.is_none() && !restore.can_enter_pin() {
+                    restore.pin = None;
+                    self.open_history_restore();
+                }
+            }
             helper::Event::Chat { mut chat } if chat.network != Network::Other => {
                 let selected = self.selected_room();
                 chat.title = clean(&chat.title, 255, false);
@@ -1211,7 +1350,10 @@ impl Chat {
             .and_then(|id| self.rooms.iter().find(|room| room.id == id));
         let composer = room.and_then(|room| self.composers.get(&room.id));
         let has_reply = composer.is_some_and(|composer| composer.reply_to.is_some());
-        let composer_height = if has_reply && conversation.height >= 7 {
+        let restore = &self.history_restore;
+        let composer_height = if restore.pin.is_some() {
+            conversation.height.min(3)
+        } else if has_reply && conversation.height >= 7 {
             4
         } else if room.is_some() && conversation.height >= 6 {
             3
@@ -1450,7 +1592,13 @@ impl Chat {
             }
         }
         if composer_height > 0 {
-            if let Some(focus) = &self.message_focus
+            if let Some(pin) = &restore.pin {
+                frame.render_widget(
+                    Paragraph::new("•".repeat(pin.len()))
+                        .block(Block::bordered().title(" Messenger backup PIN ")),
+                    input,
+                );
+            } else if let Some(focus) = &self.message_focus
                 && let Some(action) = focus.action
             {
                 self.draw_message_actions(frame, input, focus.id, action);
@@ -1463,7 +1611,16 @@ impl Chat {
             }
         }
         let send_error = composer.and_then(|composer| composer.error.as_deref());
-        let footer_text = if let Some(focus) = &self.message_focus {
+        let restore_offered = self.in_encrypted_messenger_room() && restore.can_enter_pin();
+        let footer_text = if restore.pin.is_some() {
+            if restore.request.is_some() {
+                "Checking Messenger PIN…   Esc Close"
+            } else if let Some(feedback) = &restore.feedback {
+                feedback
+            } else {
+                "6-digit PIN   Enter Restore history   Esc Cancel"
+            }
+        } else if let Some(focus) = &self.message_focus {
             match focus.action {
                 Some(MessageAction::ConfirmDelete) => "y Unsend   Esc Cancel",
                 Some(MessageAction::PickReaction(_)) => "←/→ Emoji   Enter Apply   Esc Back",
@@ -1483,6 +1640,10 @@ impl Chat {
             "Reading clipboard…   Esc Chats"
         } else if let Some(status) = send_error.or(shared_media.status()) {
             status
+        } else if !self.editing
+            && let Some(feedback) = &restore.feedback
+        {
+            feedback
         } else if !self.status.is_empty() {
             &self.status
         } else if let Some(error) = self.history.error.as_deref() {
@@ -1490,13 +1651,21 @@ impl Chat {
         } else if let Some(page) = loading.filter(|page| *page != Page::Latest) {
             page.loading_text()
         } else if self.history.at_start && !self.editing {
-            "Start of available history   PgDn Newer   End Latest   n/N Unread"
+            if restore_offered {
+                "Start of available history   r Restore history   PgDn Newer   End Latest"
+            } else {
+                "Start of available history   PgDn Newer   End Latest   n/N Unread"
+            }
         } else if self.editing && composer.is_some_and(|draft| draft.attachment.is_some()) {
             "↑ Messages   Enter Send   Ctrl+X Remove image   Ctrl+V Paste   Esc Chats"
         } else if self.editing && has_reply {
             "↑ Messages   Enter Send   Ctrl+V Paste   Ctrl+R Clear reply   Esc Chats"
         } else if self.editing {
             "↑ Messages   Enter Send   Ctrl+V Paste   PgUp/PgDn Scroll   Esc Chats"
+        } else if restore.request.is_some() {
+            "Checking Messenger PIN…"
+        } else if restore_offered {
+            "r Restore history   ↑/↓ Chats   Enter Write   PgUp/PgDn Scroll   q Quit"
         } else {
             BROWSE_CONTROLS
         };
@@ -1836,7 +2005,8 @@ mod tests {
             id: 10,
             result: None,
             error: Some(helper::ReplyError {
-                message: "Session expired".into()
+                code: "not_logged_in".into(),
+                message: "Session expired".into(),
             }),
         }));
         let composer = chat.composers.get_mut(&1).unwrap();
@@ -1886,6 +2056,7 @@ mod tests {
             network: Network::Instagram,
             title: "Alice".into(),
             kind: ConversationKind::Direct,
+            encrypted: false,
             unread: 0,
         };
         let mut chat = Chat {

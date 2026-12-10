@@ -45,12 +45,24 @@ pub enum AccountState {
     Error,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupState {
+    None,
+    Locked,
+    Restored,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Deserialize)]
 pub struct Conversation {
     pub id: i64,
     pub network: Network,
     pub title: String,
     pub kind: ConversationKind,
+    #[serde(default)]
+    pub encrypted: bool,
     #[serde(default)]
     pub unread: u64,
 }
@@ -189,6 +201,11 @@ pub enum Event {
         state: AccountState,
         error: Option<String>,
     },
+    EncryptedHistory {
+        network: Network,
+        state: BackupState,
+        attempts_left: Option<u32>,
+    },
     Chat {
         chat: Conversation,
     },
@@ -244,6 +261,8 @@ pub struct Reply {
 
 #[derive(Deserialize)]
 pub struct ReplyError {
+    #[serde(default)]
+    pub code: String,
     pub message: String,
 }
 
