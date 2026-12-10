@@ -1,0 +1,120 @@
+diff --git a/helper/internal/messenger/chats.go b/helper/internal/messenger/chats.go
+index 2b4421c..04aacdc 100644
+--- a/helper/internal/messenger/chats.go
++++ b/helper/internal/messenger/chats.go
+@@ -357,6 +357,7 @@ func (m *Messenger) chatObject(c *chat) proto.Chat {
+ 		ID: c.id, Network: net, Kind: c.kind, Title: m.title(c),
+ 		Order: c.activity, Unread: c.unread, Muted: m.muted(c), Archived: c.archived,
+ 		Encrypted: c.encrypted, Request: c.request, CanSend: !c.cantReply,
++		OutgoingBubbleColor: c.outgoingBubbleColor,
+ 	}
+ 	if c.readUpTo > 0 {
+ 		out.ReadInbox = positionOf(c.readUpTo)
+diff --git a/helper/internal/messenger/model.go b/helper/internal/messenger/model.go
+index 9f2a3c1..0136433 100644
+--- a/helper/internal/messenger/model.go
++++ b/helper/internal/messenger/model.go
+@@ -51,17 +51,18 @@ type chat struct {
+ 	// (applyBackupPage), anything below in the answers asked for.
+ 	given int64
+
+-	name      string // a group's own name
+-	picture   string // a group's picture URL
+-	other     int64  // a dm's other person
+-	members   []int64
+-	nicknames map[int64]string
+-	server    string // the encrypted chat's JID server, when encrypted
+-	folder    string
+-	encrypted bool
+-	archived  bool
+-	request   bool
+-	cantReply bool
++	name                string // a group's own name
++	picture             string // a group's picture URL
++	other               int64  // a dm's other person
++	members             []int64
++	nicknames           map[int64]string
++	server              string // the encrypted chat's JID server, when encrypted
++	folder              string
++	encrypted           bool
++	archived            bool
++	request             bool
++	cantReply           bool
++	outgoingBubbleColor int64
+ 	// receiptsOff is set once Messenger's thread tables said your read
+ 	// receipts are off in this chat (either of their two flags).
+ 	receiptsOff bool
+diff --git a/helper/internal/messenger/tables.go b/helper/internal/messenger/tables.go
+index 76ebdea..187a2fb 100644
+--- a/helper/internal/messenger/tables.go
++++ b/helper/internal/messenger/tables.go
+@@ -282,19 +282,24 @@ func (m *Messenger) thread(t threadInfo) *chat {
+ 		c.name = t.GetThreadName()
+ 		c.picture = t.GetThreadPictureUrl()
+ 	}
+-	var activity, read int64
++	var activity, read, bubbleColor int64
+ 	var cantReply, receiptsOff bool
+ 	switch tt := t.(type) {
+ 	case *table.LSDeleteThenInsertThread:
+ 		activity, read = tt.LastActivityTimestampMs, tt.LastReadWatermarkTimestampMs
+ 		cantReply = tt.DisableComposerInput || reasonGiven(tt.CannotReplyReason)
+ 		receiptsOff = flagOn(tt.ReadReceiptsDisabledV2)
++		bubbleColor = tt.OutgoingBubbleColor
+ 	case *table.LSUpdateOrInsertThread:
+ 		activity, read = tt.LastActivityTimestampMs, tt.LastReadWatermarkTimestampMs
+ 		// Loosely typed since mautrix-meta v26.11: compared with 0, a row
+ 		// that leaves it out (nil) would say the chat can't be answered.
+ 		cantReply = tt.DisableComposerInput || reasonGiven(tt.CannotReplyReason)
+ 		receiptsOff = tt.IsReadReceiptsDisabled || tt.ReadReceiptsDisabledV2 != 0
++		bubbleColor = tt.OutgoingBubbleColor
++	}
++	if bubbleColor != 0 {
++		c.outgoingBubbleColor = bubbleColor
+ 	}
+ 	c.cantReply = cantReply
+ 	// Once Messenger says your read receipts are off in a chat they stay off
+diff --git a/helper/internal/proto/proto.go b/helper/internal/proto/proto.go
+index fa5f9e0..d281024 100644
+--- a/helper/internal/proto/proto.go
++++ b/helper/internal/proto/proto.go
+@@ -106,22 +106,23 @@ type Image struct {
+
+ // Chat is one conversation in the chat list.
+ type Chat struct {
+-	ID          int64    `json:"id"`
+-	Network     Network  `json:"network"`
+-	Kind        ChatKind `json:"kind"`
+-	Title       string   `json:"title"`
+-	UserID      int64    `json:"user_id,omitempty"`
+-	Photo       *Image   `json:"photo,omitempty"`
+-	Order       int64    `json:"order"`
+-	Unread      int      `json:"unread"`
+-	Muted       bool     `json:"muted"`
+-	Archived    bool     `json:"archived"`
+-	Encrypted   bool     `json:"encrypted"`
+-	Request     bool     `json:"request"`
+-	CanSend     bool     `json:"can_send"`
+-	ReadInbox   int64    `json:"read_inbox"`
+-	ReadOutbox  int64    `json:"read_outbox"`
+-	LastMessage *Message `json:"last_message,omitempty"`
++	ID                  int64    `json:"id"`
++	Network             Network  `json:"network"`
++	Kind                ChatKind `json:"kind"`
++	Title               string   `json:"title"`
++	UserID              int64    `json:"user_id,omitempty"`
++	Photo               *Image   `json:"photo,omitempty"`
++	Order               int64    `json:"order"`
++	Unread              int      `json:"unread"`
++	Muted               bool     `json:"muted"`
++	Archived            bool     `json:"archived"`
++	Encrypted           bool     `json:"encrypted"`
++	Request             bool     `json:"request"`
++	CanSend             bool     `json:"can_send"`
++	ReadInbox           int64    `json:"read_inbox"`
++	ReadOutbox          int64    `json:"read_outbox"`
++	LastMessage         *Message `json:"last_message,omitempty"`
++	OutgoingBubbleColor int64    `json:"outgoing_bubble_color,omitempty"`
+ }
+
+ // User is a person, yourself included.

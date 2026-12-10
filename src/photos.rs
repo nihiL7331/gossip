@@ -44,6 +44,7 @@ pub struct PreviewCard<'a> {
     pub selected: bool,
     pub title: &'static str,
     pub caption: Option<&'a str>,
+    pub highlight: Color,
 }
 
 #[derive(Clone, Copy)]
@@ -327,6 +328,7 @@ impl Photos {
             selected,
             title,
             caption,
+            highlight,
         } = clip;
         let width = area.width.min(CARD_COLUMNS);
         let x = if outgoing {
@@ -337,7 +339,7 @@ impl Photos {
         let height = (CARD_ROWS - skipped).min(area.height - row);
         let y = area.y + row;
         let border = if selected {
-            Style::new().fg(Color::Cyan)
+            Style::new().fg(highlight)
         } else {
             Style::new().fg(Color::DarkGray)
         };

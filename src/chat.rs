@@ -31,6 +31,7 @@ use serde_json::json;
 use tokio::time::Instant;
 
 use crate::{
+    appearance::{Appearance, DEFAULT_REACTIONS, rgb_color, valid_reaction},
     clipboard::{Clipboard, Paste},
     composer::{Composer, ReplyTarget, Send},
     helper::{
@@ -45,9 +46,6 @@ use crate::{
 
 const BROWSE_CONTROLS: &str =
     "↑/↓ Chats   n/N Unread   Enter Write   PgUp/PgDn Scroll   End Latest   q Quit";
-const OUTGOING_BACKGROUND: Color = Color::Rgb(26, 91, 83);
-const INCOMING_BACKGROUND: Color = Color::Rgb(49, 56, 69);
-const REACTION_EMOJI: [&str; 8] = ["👍", "❤️", "😂", "😮", "😢", "😡", "😍", "🔥"];
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -179,6 +177,7 @@ enum MessageAction {
     React,
     Delete,
     PickReaction(usize),
+    CustomReaction,
     ConfirmDelete,
 }
 
@@ -190,6 +189,8 @@ struct MessageFocus {
 
 #[derive(Default)]
 struct Chat {
+    appearance: Appearance,
+    reaction_input: String,
     rooms: Vec<Conversation>,
     selected: ListState,
     timeline: Option<i64>,
@@ -214,6 +215,7 @@ pub fn start(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
         Some(_) => return Err(crate::USAGE.into()),
     };
     let demo = fake.then(tempfile::tempdir).transpose()?;
+    let appearance = Appearance::load()?;
     let data = match &demo {
         Some(dir) => dir.path().to_owned(),
         None => {
@@ -267,7 +269,14 @@ pub fn start(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
         let shared_media = SharedMedia::new(data.clone());
         let photos = Photos::new(data);
         execute!(std::io::stdout(), EnableBracketedPaste)?;
-        let result = runtime.block_on(run(terminal, &mut helper, login, photos, shared_media));
+        let result = runtime.block_on(run(
+            terminal,
+            &mut helper,
+            login,
+            photos,
+            shared_media,
+            appearance,
+        ));
         let restore = execute!(std::io::stdout(), DisableBracketedPaste);
         result.and(restore.map_err(Into::into))
     });
@@ -281,10 +290,12 @@ async fn run(
     login: Vec<(Network, String)>,
     mut photos: Photos,
     mut shared_media: SharedMedia,
+    appearance: Appearance,
 ) -> Result<(), Box<dyn Error>> {
     let mut keys = EventStream::new();
     let mut clipboard = Clipboard::default();
     let mut chat = Chat {
+        appearance,
         status: "Connecting…".into(),
         kitty_graphics: photos.supports_images(),
         ..Chat::default()
@@ -392,6 +403,12 @@ async fn run(
                             }
                             _ => continue,
                         }
+                    }
+                }
+                Some(Event::Paste(text)) if chat.message_focus.as_ref().is_some_and(|focus| focus.action == Some(MessageAction::CustomReaction)) => {
+                    let emoji = text.trim();
+                    if valid_reaction(emoji) {
+                        chat.reaction_input = emoji.into();
                     }
                 }
                 Some(Event::Paste(text)) if chat.editing && chat.message_focus.is_none()
@@ -691,6 +708,28 @@ impl Chat {
             (Some(MessageAction::PickReaction(_)), KeyCode::Esc) => {
                 self.set_message_action(Some(MessageAction::React));
             }
+            (Some(MessageAction::CustomReaction), KeyCode::Esc) => {
+                self.set_message_action(Some(MessageAction::PickReaction(
+                    self.appearance.reactions.len(),
+                )));
+            }
+            (Some(MessageAction::CustomReaction), KeyCode::Char(ch))
+                if key.modifiers.is_empty()
+                    && !ch.is_whitespace()
+                    && !ch.is_control()
+                    && self.reaction_input.len() + ch.len_utf8() <= 64 =>
+            {
+                self.reaction_input.push(ch);
+            }
+            (Some(MessageAction::CustomReaction), KeyCode::Backspace) => {
+                self.reaction_input.pop();
+            }
+            (Some(MessageAction::CustomReaction), KeyCode::Enter)
+                if pressed && can_react && valid_reaction(&self.reaction_input) =>
+            {
+                let emoji = std::mem::take(&mut self.reaction_input);
+                self.react(id, Some(&emoji), helper).await?;
+            }
             (Some(_), KeyCode::Esc) => self.set_message_action(None),
             (
                 Some(MessageAction::PickReaction(index)),
@@ -786,7 +825,8 @@ impl Chat {
             (Some(MessageAction::Reply), KeyCode::Enter) if pressed => self.reply_to_message(id),
             (Some(MessageAction::React), KeyCode::Enter) if pressed && can_react => {
                 let current = self.own_reaction(id).and_then(|own| {
-                    REACTION_EMOJI
+                    self.appearance
+                        .reactions
                         .iter()
                         .position(|emoji| same_emoji(own, emoji))
                 });
@@ -794,26 +834,13 @@ impl Chat {
             }
             (Some(MessageAction::PickReaction(index)), KeyCode::Enter) if pressed && can_react => {
                 let choice = index.min(self.reaction_choice_count(id) - 1);
-                let emoji = REACTION_EMOJI.get(choice).copied();
-                if let Some(room) = self.timeline
-                    && !emoji
-                        .zip(self.own_reaction(id))
-                        .is_some_and(|(next, own)| same_emoji(next, own))
-                {
-                    let request = helper
-                        .request(
-                            "react",
-                            json!({
-                                "chat_id": room, "message_id": id, "emoji": emoji,
-                            }),
-                        )
-                        .await?;
-                    self.message_request = Some((request, room));
-                    if let Some(composer) = self.composers.get_mut(&room) {
-                        composer.error = None;
-                    }
+                if choice == self.appearance.reactions.len() {
+                    self.reaction_input.clear();
+                    self.set_message_action(Some(MessageAction::CustomReaction));
+                } else {
+                    let emoji = self.appearance.reactions.get(choice).cloned();
+                    self.react(id, emoji.as_deref(), helper).await?;
                 }
-                self.set_message_action(None);
             }
             (Some(MessageAction::Delete), KeyCode::Enter) if pressed && can_delete => {
                 self.set_message_action(Some(MessageAction::ConfirmDelete));
@@ -915,7 +942,28 @@ impl Chat {
     }
 
     fn reaction_choice_count(&self, id: i64) -> usize {
-        REACTION_EMOJI.len() + usize::from(self.own_reaction(id).is_some())
+        self.appearance.reactions.len() + 1 + usize::from(self.own_reaction(id).is_some())
+    }
+
+    async fn react(&mut self, id: i64, emoji: Option<&str>, helper: &mut Helper) -> io::Result<()> {
+        if let Some(room) = self.timeline
+            && !emoji
+                .zip(self.own_reaction(id))
+                .is_some_and(|(next, own)| same_emoji(next, own))
+        {
+            let request = helper
+                .request(
+                    "react",
+                    json!({"chat_id": room, "message_id": id, "emoji": emoji}),
+                )
+                .await?;
+            self.message_request = Some((request, room));
+            if let Some(composer) = self.composers.get_mut(&room) {
+                composer.error = None;
+            }
+        }
+        self.set_message_action(None);
+        Ok(())
     }
 
     fn reply_to_message(&mut self, id: i64) {
@@ -1269,7 +1317,18 @@ impl Chat {
         if !preview.is_some_and(|preview| preview.preview_only)
             && (!inline_image || !body.is_empty())
         {
-            lines.extend(message_bubble(&body, width, message.outgoing));
+            let background = if message.outgoing {
+                self.current_room()
+                    .filter(|room| {
+                        room.network == Network::Messenger && self.appearance.messenger_colors
+                    })
+                    .and_then(|room| room.outgoing_bubble_color)
+                    .map(|packed| rgb_color(packed as u32))
+                    .unwrap_or(self.appearance.outgoing_bubble)
+            } else {
+                self.appearance.incoming_bubble
+            };
+            lines.extend(message_bubble(&body, width, message.outgoing, background));
         }
         lines
     }
@@ -1599,6 +1658,7 @@ impl Chat {
                         selected,
                         title,
                         caption: None,
+                        highlight: self.appearance.media_outline,
                     },
                 );
             }
@@ -1627,6 +1687,7 @@ impl Chat {
                             selected,
                             title: preview.label(),
                             caption: caption.as_deref(),
+                            highlight: self.appearance.media_outline,
                         },
                     );
                 }
@@ -1680,6 +1741,9 @@ impl Chat {
             match focus.action {
                 Some(MessageAction::ConfirmDelete) => "y Unsend   Esc Cancel",
                 Some(MessageAction::PickReaction(_)) => "←/→ Emoji   Enter Apply   Esc Back",
+                Some(MessageAction::CustomReaction) => {
+                    "Type or paste one emoji   Enter Apply   Esc Back"
+                }
                 Some(_) => "←/→ Action   Enter Select   Esc Back",
                 None if focus.moving_older.is_some() => "Loading messages…   Esc Write",
                 None if self
@@ -1735,19 +1799,25 @@ impl Chat {
         id: i64,
         action: MessageAction,
     ) {
-        let title = if matches!(action, MessageAction::PickReaction(_)) {
-            " React "
-        } else {
-            " Message actions "
+        let title = match action {
+            MessageAction::PickReaction(_) => " React ",
+            MessageAction::CustomReaction => " Custom reaction ",
+            _ => " Message actions ",
         };
         let block = Block::bordered().title(title);
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let highlight = Style::new().add_modifier(Modifier::REVERSED);
+        if action == MessageAction::CustomReaction {
+            frame.render_widget(Paragraph::new(self.reaction_input.as_str()), inner);
+            return;
+        }
         if let MessageAction::PickReaction(index) = action {
             let own = self.own_reaction(id);
             let selected = index.min(self.reaction_choice_count(id) - 1);
-            let mut items: Vec<_> = REACTION_EMOJI
+            let mut items: Vec<_> = self
+                .appearance
+                .reactions
                 .iter()
                 .enumerate()
                 .map(|(index, emoji)| {
@@ -1762,8 +1832,17 @@ impl Chat {
                     Span::styled(format!(" {emoji} "), style)
                 })
                 .collect();
+            let custom = self.appearance.reactions.len();
+            items.push(Span::styled(
+                " Custom… ",
+                if selected == custom {
+                    highlight
+                } else {
+                    Style::new()
+                },
+            ));
             if own.is_some() {
-                let style = if selected == REACTION_EMOJI.len() {
+                let style = if selected == custom + 1 {
                     highlight
                 } else {
                     Style::new()
@@ -1835,7 +1914,7 @@ fn reaction_lines(message: &Message, width: usize) -> Vec<Line<'static>> {
     let mut chips = Vec::new();
     let mut used = 0;
     for reaction in &message.reactions {
-        let emoji = REACTION_EMOJI
+        let emoji = DEFAULT_REACTIONS
             .iter()
             .copied()
             .find(|emoji| same_emoji(emoji, &reaction.emoji));
@@ -1948,7 +2027,12 @@ fn wrap_lines(text: &str, width: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn message_bubble(text: &str, width: usize, outgoing: bool) -> Vec<Line<'static>> {
+fn message_bubble(
+    text: &str,
+    width: usize,
+    outgoing: bool,
+    background: Color,
+) -> Vec<Line<'static>> {
     let padding = usize::from(width >= 5);
     let text_width = (width * 3 / 4).saturating_sub(2 * padding).max(1);
     let rows: Vec<_> = textwrap::wrap(text, text_width)
@@ -1956,12 +2040,20 @@ fn message_bubble(text: &str, width: usize, outgoing: bool) -> Vec<Line<'static>
         .map(|row| Span::raw(row.into_owned()))
         .collect();
     let widest = rows.iter().map(Span::width).max().unwrap_or_default();
-    let (alignment, background) = if outgoing {
-        (Alignment::Right, OUTGOING_BACKGROUND)
+    let alignment = if outgoing {
+        Alignment::Right
     } else {
-        (Alignment::Left, INCOMING_BACKGROUND)
+        Alignment::Left
     };
-    let style = Style::new().fg(Color::White).bg(background);
+    let foreground = match background {
+        Color::Rgb(r, g, b)
+            if 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) > 145_000 =>
+        {
+            Color::Black
+        }
+        _ => Color::White,
+    };
+    let style = Style::new().fg(foreground).bg(background);
     rows.into_iter()
         .map(|row| {
             let left = " ".repeat(padding);
@@ -1978,6 +2070,7 @@ fn message_bubble(text: &str, width: usize, outgoing: bool) -> Vec<Line<'static>
 
 #[cfg(test)]
 mod tests {
+    use crate::appearance::{INCOMING_BACKGROUND, OUTGOING_BACKGROUND};
     use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
 
     use super::*;
@@ -1991,6 +2084,7 @@ mod tests {
             "one two three four",
             usize::from(area.width),
             true,
+            OUTGOING_BACKGROUND,
         ));
         Paragraph::new(lines).render(area, &mut buffer);
 
@@ -2113,6 +2207,7 @@ mod tests {
             title: "Alice".into(),
             kind: ConversationKind::Direct,
             photo: None,
+            outgoing_bubble_color: None,
             order: 0,
             encrypted: false,
             unread: 0,

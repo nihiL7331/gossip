@@ -62,6 +62,7 @@ pub struct Conversation {
     pub title: String,
     pub kind: ConversationKind,
     pub photo: Option<Thumbnail>,
+    pub outgoing_bubble_color: Option<i64>,
     #[serde(default)]
     pub order: i64,
     #[serde(default)]

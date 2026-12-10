@@ -1,3 +1,4 @@
+mod appearance;
 mod chat;
 mod clipboard;
 mod composer;
