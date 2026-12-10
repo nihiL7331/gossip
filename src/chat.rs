@@ -33,7 +33,7 @@ use crate::{
     clipboard::{Clipboard, Paste},
     composer::{Composer, ReplyTarget, Send},
     helper::{
-        self, AccountState, Conversation, ConversationKind, Helper, Message, MessageReply,
+        self, AccountState, Conversation, ConversationKind, Helper, Media, Message, MessageReply,
         MessageState, Network, clean,
     },
     history::{History, LinePosition, Page},
@@ -86,6 +86,7 @@ enum TimelineRow {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MessageAction {
     Play,
+    Listen,
     PlayWindow,
     OpenPost,
     OpenImage,
@@ -404,6 +405,9 @@ async fn run(
             shared_media.playback_finished(result);
         }
 
+        if chat.message_focus.is_none() {
+            shared_media.stop_voice().await;
+        }
         let selected = chat.selected_room();
         if selected != chat.timeline {
             clipboard.cancel();
@@ -568,6 +572,7 @@ impl Chat {
                 self.set_message_action(Some(first))
             }
             (None, KeyCode::Esc) => self.clear_message_focus(),
+            (None, KeyCode::Char('s')) => shared_media.stop_voice().await,
             (Some(MessageAction::ConfirmDelete), KeyCode::Esc) => {
                 self.set_message_action(Some(MessageAction::Delete));
             }
@@ -591,6 +596,7 @@ impl Chat {
             (
                 Some(
                     action @ (MessageAction::Play
+                    | MessageAction::Listen
                     | MessageAction::PlayWindow
                     | MessageAction::OpenPost
                     | MessageAction::OpenImage
@@ -630,7 +636,7 @@ impl Chat {
                 {
                     match action {
                         MessageAction::OpenPost => shared_media.view_post(preview, helper).await?,
-                        MessageAction::OpenInstagram => shared_media.open_browser(preview),
+                        MessageAction::OpenInstagram => shared_media.open_browser(preview).await,
                         _ => {
                             let in_terminal =
                                 self.terminal_video() && action == MessageAction::Play;
@@ -648,6 +654,18 @@ impl Chat {
                     .and_then(PhotoFiles::from_message)
                 {
                     shared_media.view_photo(files, helper).await?;
+                }
+                self.set_message_action(None);
+            }
+            (Some(MessageAction::Listen), KeyCode::Enter) if pressed => {
+                if let Some(file) = self
+                    .history
+                    .messages
+                    .get(&id)
+                    .and_then(|message| message.media.as_ref())
+                    .and_then(Media::audio_file)
+                {
+                    shared_media.listen(file, helper).await?;
                 }
                 self.set_message_action(None);
             }
@@ -728,6 +746,13 @@ impl Chat {
         let message = self.history.messages.get(&id);
         let preview = message.and_then(MediaPreview::from_message);
         let mut actions = Vec::new();
+        if message
+            .and_then(|message| message.media.as_ref())
+            .and_then(Media::audio_file)
+            .is_some()
+        {
+            actions.push(MessageAction::Listen);
+        }
         if self.kitty_graphics && message.and_then(PhotoFiles::from_message).is_some() {
             actions.push(MessageAction::OpenImage);
         }
@@ -1051,7 +1076,7 @@ impl Chat {
                             || preview.is_some_and(MediaPreview::has_video)
                                 && media.kind == "video")
                     })
-                    .map(|media| format!("[{}]", clean(&media.kind, 80, false)))
+                    .map(|media| media_label(media, 80))
             });
         let body = match attachment {
             Some(label) if text.is_empty() => label,
@@ -1513,6 +1538,7 @@ impl Chat {
             .map(|(index, choice)| {
                 let label = match choice {
                     MessageAction::Play => " Play ",
+                    MessageAction::Listen => " Listen ",
                     MessageAction::PlayWindow => " Play in window ",
                     MessageAction::OpenPost => " Open post ",
                     MessageAction::OpenImage => " Open image ",
@@ -1605,9 +1631,23 @@ fn message_snippet(message: &Message) -> String {
         return clean(unsupported, 84, false);
     }
     if let Some(media) = &message.media {
-        return format!("[{}]", clean(&media.kind, 40, false));
+        return media_label(media, 40);
     }
     "Message".into()
+}
+
+fn media_label(media: &Media, limit: usize) -> String {
+    if let Some(label) = media.audio_label() {
+        if media.duration == 0 {
+            return format!("[{label}]");
+        }
+        return format!(
+            "[{label} · {}:{:02}]",
+            media.duration / 60,
+            media.duration % 60
+        );
+    }
+    format!("[{}]", clean(&media.kind, limit, false))
 }
 
 fn wrap_lines(text: &str, width: usize) -> Vec<Line<'static>> {
@@ -1914,6 +1954,29 @@ mod tests {
         assert!(!chat.message_actions(21).contains(&MessageAction::OpenImage));
         chat.kitty_graphics = false;
         assert!(!chat.message_actions(20).contains(&MessageAction::OpenImage));
+    }
+
+    #[test]
+    fn voice_messages_show_duration_and_open_the_listen_action() {
+        let mut chat = Chat::default();
+        let message = serde_json::from_value(json!({
+            "id": 20, "chat_id": 1, "outgoing": false,
+            "media": {"kind": "voice", "file_id": 12, "duration": 65}
+        }))
+        .unwrap();
+        assert_eq!(message_snippet(&message), "[Voice message · 1:05]");
+        chat.history.insert_live(message);
+        assert!(chat.message_actions(20)[0] == MessageAction::Listen);
+
+        chat.history
+            .messages
+            .get_mut(&20)
+            .unwrap()
+            .media
+            .as_mut()
+            .unwrap()
+            .view_once = true;
+        assert!(!chat.message_actions(20).contains(&MessageAction::Listen));
     }
 
     #[test]

@@ -202,8 +202,9 @@ enum Work {
         video: PathBuf,
         in_terminal: bool,
     },
-    PostAudio {
+    Listen {
         file: i32,
+        kind: AudioKind,
     },
 }
 
@@ -211,7 +212,13 @@ enum Work {
 enum External {
     Video,
     Browser,
-    PostAudio,
+    Audio(AudioKind),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AudioKind {
+    Post,
+    VoiceMessage,
 }
 
 pub struct Playback {
@@ -311,6 +318,7 @@ impl SharedMedia {
         in_terminal: bool,
         helper: &mut Helper,
     ) -> io::Result<()> {
+        self.stop_voice().await;
         if self.external.is_some()
             || self.pending.as_ref().is_some_and(|pending| {
                 matches!(pending.work, Work::Video { .. } | Work::Audio { .. })
@@ -425,14 +433,19 @@ impl SharedMedia {
                 if self
                     .external
                     .as_ref()
-                    .is_none_or(|(_, kind)| *kind == External::PostAudio)
-                    && self
-                        .pending
-                        .as_ref()
-                        .is_none_or(|pending| matches!(pending.work, Work::PostAudio { .. })) =>
+                    .is_none_or(|(_, kind)| *kind == External::Audio(AudioKind::Post))
+                    && self.pending.as_ref().is_none_or(|pending| {
+                        matches!(
+                            pending.work,
+                            Work::Listen {
+                                kind: AudioKind::Post,
+                                ..
+                            }
+                        )
+                    }) =>
             {
                 if let Some(video) = viewer.media().and_then(Video::from_media) {
-                    self.stop_post_audio().await;
+                    self.stop_audio().await;
                     self.download_video(video, in_terminal && key == KeyCode::Enter, helper)
                         .await?;
                 }
@@ -441,11 +454,11 @@ impl SharedMedia {
                 if self
                     .external
                     .as_ref()
-                    .is_none_or(|(_, kind)| *kind == External::PostAudio) =>
+                    .is_none_or(|(_, kind)| *kind == External::Audio(AudioKind::Post)) =>
             {
                 let mut browser = Command::new("xdg-open");
                 browser.arg(&viewer.url);
-                self.stop_post_audio().await;
+                self.stop_audio().await;
                 self.launch(browser, External::Browser);
             }
             _ => {}
@@ -547,7 +560,8 @@ impl SharedMedia {
         };
     }
 
-    pub fn open_browser(&mut self, preview: MediaPreview<'_>) {
+    pub async fn open_browser(&mut self, preview: MediaPreview<'_>) {
+        self.stop_voice().await;
         if let Some(link) = preview.link
             && self.external.is_none()
         {
@@ -652,7 +666,7 @@ impl SharedMedia {
         };
         let id = match &pending.work {
             Work::Video { video, .. } => video.file,
-            Work::Audio { file, .. } | Work::PostAudio { file } => *file,
+            Work::Audio { file, .. } | Work::Listen { file, .. } => *file,
             Work::Resolve { .. } => return Ok(false),
         };
         if id != file.id || (!file.done && file.error.is_none()) {
@@ -695,7 +709,7 @@ impl SharedMedia {
             Work::Audio {
                 video, in_terminal, ..
             } => self.play(video, Some(path), in_terminal),
-            Work::PostAudio { .. } => {
+            Work::Listen { kind, .. } => {
                 let mut player = mpv_command();
                 player.args([
                     "--terminal=no",
@@ -705,7 +719,7 @@ impl SharedMedia {
                     "--",
                 ]);
                 player.arg(path);
-                self.launch(player, External::PostAudio);
+                self.launch(player, External::Audio(kind));
             }
             Work::Resolve { .. } => unreachable!("only a download matches a file event"),
         }
@@ -731,7 +745,7 @@ impl SharedMedia {
             }) => Some(code.clone()),
             _ => None,
         };
-        self.cancel(helper).await?;
+        self.cancel_pending(helper).await?;
         if let Some(code) = preview {
             self.remember(code, Resolved::default());
         } else {
@@ -749,7 +763,11 @@ impl SharedMedia {
     }
 
     async fn cancel(&mut self, helper: &mut Helper) -> io::Result<()> {
-        self.stop_post_audio().await;
+        self.stop_audio().await;
+        self.cancel_pending(helper).await
+    }
+
+    async fn cancel_pending(&mut self, helper: &mut Helper) -> io::Result<()> {
         if let Some(pending) = self.pending.take()
             && matches!(pending.work, Work::Resolve { .. })
         {
@@ -758,6 +776,36 @@ impl SharedMedia {
                 .await?;
         }
         Ok(())
+    }
+
+    pub async fn listen(&mut self, file: i32, helper: &mut Helper) -> io::Result<()> {
+        self.stop_voice().await;
+        if self.external.is_some() {
+            self.status = "Close the current player before listening".into();
+            return Ok(());
+        }
+        self.cancel(helper).await?;
+        self.download_audio(file, AudioKind::VoiceMessage, helper)
+            .await
+    }
+
+    pub async fn stop_voice(&mut self) {
+        if self.pending.as_ref().is_some_and(|pending| {
+            matches!(
+                pending.work,
+                Work::Listen {
+                    kind: AudioKind::VoiceMessage,
+                    ..
+                }
+            )
+        }) || self
+            .external
+            .as_ref()
+            .is_some_and(|(_, kind)| *kind == External::Audio(AudioKind::VoiceMessage))
+        {
+            self.stop_audio().await;
+            self.status.clear();
+        }
     }
 
     async fn start_post_audio(&mut self, helper: &mut Helper) -> io::Result<()> {
@@ -770,30 +818,39 @@ impl SharedMedia {
         let Some(video) = viewer.media().and_then(Video::from_media) else {
             return Ok(());
         };
-        let file = video.audio.unwrap_or(video.file);
+        self.download_audio(video.audio.unwrap_or(video.file), AudioKind::Post, helper)
+            .await
+    }
+
+    async fn download_audio(
+        &mut self,
+        file: i32,
+        kind: AudioKind,
+        helper: &mut Helper,
+    ) -> io::Result<()> {
         let id = helper
             .request("download", json!({"file_id": file, "priority": "high"}))
             .await?;
-        self.set_pending(
-            id,
-            Work::PostAudio { file },
-            "Loading post audio…   Esc Chat",
-        );
+        let status = match kind {
+            AudioKind::Post => "Loading post audio…   Esc Chat",
+            AudioKind::VoiceMessage => "Loading audio…   s Stop   Esc Write",
+        };
+        self.set_pending(id, Work::Listen { file, kind }, status);
         Ok(())
     }
 
-    async fn stop_post_audio(&mut self) {
+    async fn stop_audio(&mut self) {
         if self
             .pending
             .as_ref()
-            .is_some_and(|pending| matches!(pending.work, Work::PostAudio { .. }))
+            .is_some_and(|pending| matches!(pending.work, Work::Listen { .. }))
         {
             self.pending = None;
         }
         if self
             .external
             .as_ref()
-            .is_some_and(|(_, kind)| *kind == External::PostAudio)
+            .is_some_and(|(_, kind)| matches!(kind, External::Audio(_)))
             && let Some((mut player, _)) = self.external.take()
         {
             let _ = player.kill().await;
@@ -854,7 +911,10 @@ impl SharedMedia {
                 self.status = match kind {
                     External::Video => "Playing in mpv",
                     External::Browser => "Opening Instagram…",
-                    External::PostAudio => "",
+                    External::Audio(AudioKind::Post) => "",
+                    External::Audio(AudioKind::VoiceMessage) => {
+                        "Playing audio   s Stop   Esc Write"
+                    }
                 }
                 .into();
             }
@@ -873,8 +933,11 @@ impl SharedMedia {
         let kind = *kind;
         self.external = None;
         self.status = match (result.is_ok_and(|status| status.success()), kind) {
-            (true, _) | (_, External::PostAudio) => String::new(),
+            (true, _) | (_, External::Audio(AudioKind::Post)) => String::new(),
             (false, External::Video) => "mpv could not play this video".into(),
+            (false, External::Audio(AudioKind::VoiceMessage)) => {
+                "mpv could not play this audio".into()
+            }
             (false, External::Browser) => "Could not open Instagram in the browser".into(),
         };
     }

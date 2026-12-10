@@ -121,7 +121,24 @@ pub struct Media {
     #[serde(default)]
     pub size: u64,
     #[serde(default)]
+    pub duration: u32,
+    #[serde(default)]
     pub audio: i32,
+}
+
+impl Media {
+    pub fn audio_label(&self) -> Option<&'static str> {
+        match self.kind.as_str() {
+            "voice" => Some("Voice message"),
+            "audio" => Some("Audio"),
+            _ => None,
+        }
+    }
+
+    pub fn audio_file(&self) -> Option<i32> {
+        (self.audio_label().is_some() && self.file_id > 0 && !self.view_once)
+            .then_some(self.file_id)
+    }
 }
 
 #[derive(Deserialize)]
