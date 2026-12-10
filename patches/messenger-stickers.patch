@@ -1,0 +1,68 @@
+diff --git a/helper/internal/messenger/e2ee.go b/helper/internal/messenger/e2ee.go
+index 1a35fbf..5473b91 100644
+--- a/helper/internal/messenger/e2ee.go
++++ b/helper/internal/messenger/e2ee.go
+@@ -1441,8 +1441,13 @@ func (m *Messenger) consumerContent(msg *message, content *waConsumerApplication
+ 	case *waConsumerApplication.ConsumerApplication_Content_StickerMessage:
+ 		if tr, err := ct.StickerMessage.Decode(); err == nil {
+ 			anc := tr.GetAncillary()
+-			if anc.GetReceiverFetchID() != "" {
+-				msg.unsupported = "[Sticker]" // a sticker the app fetches by itself
++			if id := anc.GetReceiverFetchID(); id != "" {
++				sticker := proto.Media{Kind: proto.Sticker, Width: int(anc.GetWidth()), Height: int(anc.GetHeight())}
++				sticker.FileID = m.d.Files.Register(ids.FileRef{
++					Network: net, Key: "receiver-sticker:" + contentKey([]byte(id)), Name: "sticker",
++					Source: &receiverStickerSource{ID: id},
++				})
++				msg.media = append(msg.media, sticker)
+ 			} else {
+ 				msg.media = append(msg.media, m.waMedia(tr.GetIntegral().GetTransport(), proto.Sticker, whatsmeow.MediaImage, "", int(anc.GetWidth()), int(anc.GetHeight()), 0))
+ 			}
+diff --git a/helper/internal/messenger/media.go b/helper/internal/messenger/media.go
+index 4a57dbb..fdb2d0c 100644
+--- a/helper/internal/messenger/media.go
++++ b/helper/internal/messenger/media.go
+@@ -78,6 +78,9 @@ var errTooBigHere = proto.Err(proto.Unsupported, "That file is too big for tuime
+ // or a file you sent.
+ type inlineSource struct{ Data []byte }
+
++// receiverStickerSource resolves a catalog sticker only when it is displayed.
++type receiverStickerSource struct{ ID string }
++
+ // mediaHosts are where attachments may be downloaded from: Meta's own
+ // servers. Anything else (a URL a sender could have chosen) is never
+ // fetched.
+@@ -158,6 +161,33 @@ func (m *Messenger) Fetch(ctx context.Context, ref ids.FileRef, w io.Writer) err
+ 			}
+ 			return proto.Err(proto.NetworkError, "The encrypted file couldn't be downloaded; try again.")
+ 		})
++	case *receiverStickerSource:
++		m.mu.Lock()
++		cli, as := m.msgx, m.as
++		m.mu.Unlock()
++		if cli == nil {
++			return errNotConnected
++		}
++		media, err := cli.FetchReceiverFetchMedia(ctx, src.ID)
++		if err != nil {
++			hlog.Info("messenger: sticker lookup failed", hlog.Kind(err))
++			return proto.Err(proto.NetworkError, "Messenger couldn’t find the sticker.")
++		}
++		dir, err := m.d.Session.Dir()
++		if err != nil {
++			return err
++		}
++		return downloadCapped(dir, MaxSticker, w, func(f whatsmeow.File) error {
++			err := fetchURL(ctx, as, media.URL, media.MimeType, f)
++			if err == nil {
++				return nil
++			}
++			if errors.Is(err, errTooBig) {
++				return errTooBigHere
++			}
++			hlog.Info("messenger: sticker download failed", hlog.Kind(err))
++			return proto.Err(proto.NetworkError, "The sticker couldn’t be downloaded.")
++		})
+ 	case *fbSource:
+ 		m.mu.Lock()
+ 		as := m.as
