@@ -22,7 +22,7 @@ use ratatui_image::{
 use serde_json::json;
 use tokio::{task::JoinHandle, time::Instant};
 
-use crate::helper::{DownloadedFile, Helper, Message, Reply, local_file};
+use crate::helper::{DownloadedFile, Helper, Media, Message, Reply, local_file};
 
 pub const ROWS: u16 = 6;
 pub const MAX_COLUMNS: u16 = 26;
@@ -140,6 +140,46 @@ impl Photos {
 
     pub fn supports_images(&self) -> bool {
         self.picker.is_some()
+    }
+
+    pub fn post_file_id(media: &Media) -> Option<i32> {
+        if media.view_once {
+            return None;
+        }
+        if media.kind == "photo" && media.file_id > 0 && (1..=FILE_LIMIT).contains(&media.size) {
+            return Some(media.file_id);
+        }
+        media
+            .thumbnail
+            .as_ref()
+            .map(|thumbnail| thumbnail.file_id)
+            .filter(|id| *id > 0)
+    }
+
+    pub fn draw_post(&mut self, frame: &mut Frame<'_>, area: Rect, id: Option<i32>, video: bool) {
+        if area.is_empty() {
+            return;
+        }
+        let label = if let Some(id) = id.filter(|_| self.supports_images()) {
+            if self.draw_image(frame, area, id, 0, area.as_size(), Alignment::Center) {
+                return;
+            }
+            self.label(id)
+        } else if video {
+            "Video"
+        } else {
+            "Image unavailable · o Open in browser"
+        };
+        frame.render_widget(
+            Paragraph::new(label).centered(),
+            Rect::new(area.x, area.y + area.height / 2, area.width, 1),
+        );
+    }
+
+    pub fn reset_protocols(&mut self) {
+        for preview in self.previews.values_mut() {
+            preview.protocol = None;
+        }
     }
 
     pub fn draw_card(

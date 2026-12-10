@@ -4,9 +4,17 @@ use std::{
     future, io,
     path::{Path, PathBuf},
     process::Stdio,
+    rc::Rc,
     time::Duration,
 };
 
+use crossterm::event::KeyCode;
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout},
+    text::Line,
+    widgets::{Block, Paragraph},
+};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::{
@@ -14,7 +22,10 @@ use tokio::{
     time::Instant,
 };
 
-use crate::helper::{DownloadedFile, Helper, Media, Message, Reply, clean, local_file};
+use crate::{
+    helper::{DownloadedFile, Helper, Media, Message, Reply, clean, local_file},
+    photos::Photos,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const PREVIEW_CACHE_SIZE: usize = 64;
@@ -111,6 +122,10 @@ impl<'a> MediaPreview<'a> {
         self.link.and_then(InstagramLink::code)
     }
 
+    pub fn is_post(self) -> bool {
+        matches!(self.link, Some(InstagramLink::Post { .. }))
+    }
+
     pub fn has_link(self) -> bool {
         self.link.is_some()
     }
@@ -124,10 +139,11 @@ impl<'a> MediaPreview<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Default)]
 struct Resolved {
     video: Option<Video>,
     thumbnail: Option<i32>,
+    post: Option<Rc<Post>>,
 }
 
 #[derive(Deserialize)]
@@ -138,12 +154,66 @@ struct PostReply {
 #[derive(Deserialize)]
 struct Post {
     media: Vec<Media>,
+    #[serde(default)]
+    caption: String,
+}
+
+struct PostViewer {
+    post: Option<Rc<Post>>,
+    slide: usize,
+    caption_scroll: u16,
+    url: String,
+}
+
+impl PostViewer {
+    fn media(&self) -> Option<&Media> {
+        self.post.as_ref()?.media.get(self.slide)
+    }
+
+    fn set_post(&mut self, post: Rc<Post>) {
+        self.slide = self.slide.min(post.media.len().saturating_sub(1));
+        self.post = Some(post);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Load {
+    Thumbnail,
+    ViewPost,
+    Play { in_terminal: bool },
 }
 
 enum Work {
-    Resolve { code: String, play: bool },
-    Video { file: i32, audio: Option<i32> },
-    Audio { file: i32, video: PathBuf },
+    Resolve {
+        code: String,
+        load: Load,
+    },
+    Video {
+        video: Video,
+        in_terminal: bool,
+    },
+    Audio {
+        file: i32,
+        video: PathBuf,
+        in_terminal: bool,
+    },
+}
+
+pub struct Playback {
+    video: PathBuf,
+    audio: Option<PathBuf>,
+}
+
+impl Playback {
+    pub async fn run(self) -> io::Result<std::process::ExitStatus> {
+        video_command(&self.video, self.audio.as_deref(), true)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status()
+            .await
+    }
 }
 
 struct Pending {
@@ -159,6 +229,8 @@ pub struct SharedMedia {
     instagram_ready: bool,
     pending: Option<Pending>,
     external: Option<(Child, bool)>,
+    playback: Option<Playback>,
+    viewer: Option<PostViewer>,
     status: String,
 }
 
@@ -171,6 +243,8 @@ impl SharedMedia {
             instagram_ready: false,
             pending: None,
             external: None,
+            playback: None,
+            viewer: None,
             status: String::new(),
         }
     }
@@ -187,10 +261,10 @@ impl SharedMedia {
         self.visible_code = None;
     }
 
-    fn resolved(&self, code: &str) -> Option<Resolved> {
+    fn resolved(&self, code: &str) -> Option<&Resolved> {
         self.resolved
             .iter()
-            .find_map(|(key, value)| (key == code).then_some(*value))
+            .find_map(|(key, value)| (key == code).then_some(value))
     }
 
     pub fn thumbnail(&mut self, preview: MediaPreview<'_>) -> Option<i32> {
@@ -211,37 +285,220 @@ impl SharedMedia {
         if self.pending.is_none()
             && let Some(code) = self.visible_code.take()
         {
-            self.resolve(code, false, helper).await?;
+            self.resolve(code, Load::Thumbnail, helper).await?;
         }
         Ok(())
     }
 
-    pub async fn open(&mut self, preview: MediaPreview<'_>, helper: &mut Helper) -> io::Result<()> {
-        if self.external.is_some() {
+    pub async fn open(
+        &mut self,
+        preview: MediaPreview<'_>,
+        in_terminal: bool,
+        helper: &mut Helper,
+    ) -> io::Result<()> {
+        if self.external.is_some()
+            || self.pending.as_ref().is_some_and(|pending| {
+                matches!(pending.work, Work::Video { .. } | Work::Audio { .. })
+            })
+        {
             return Ok(());
         }
-        if let Some(pending) = &mut self.pending {
-            match &mut pending.work {
-                Work::Resolve { code, play }
-                    if preview.video.is_none() && Some(code.as_str()) == preview.code() =>
-                {
-                    *play = true;
-                    self.status = "Finding reel…".into();
-                    return Ok(());
-                }
-                Work::Resolve { play: false, .. } => self.cancel(helper).await?,
-                _ => return Ok(()),
-            }
-        }
+        let load = Load::Play { in_terminal };
         if let Some(video) = preview
             .video
             .or_else(|| self.resolved(preview.code()?)?.video)
         {
-            self.download_video(video, helper).await?;
+            if self.pending.is_some() {
+                self.cancel(helper).await?;
+            }
+            self.download_video(video, in_terminal, helper).await?;
         } else if let Some(code) = preview.code() {
-            self.resolve(code.to_owned(), true, helper).await?;
+            self.open_resolved(code, load, helper).await?;
         }
         Ok(())
+    }
+
+    pub async fn view_post(
+        &mut self,
+        preview: MediaPreview<'_>,
+        helper: &mut Helper,
+    ) -> io::Result<()> {
+        let Some(InstagramLink::Post { code, url }) = preview.link else {
+            return Ok(());
+        };
+        let post = self
+            .resolved(code)
+            .and_then(|resolved| resolved.post.clone());
+        let mut viewer = PostViewer {
+            post: None,
+            slide: shared_slide(url),
+            caption_scroll: 0,
+            url: url.to_owned(),
+        };
+        self.status.clear();
+        if let Some(post) = post {
+            self.cancel(helper).await?;
+            viewer.set_post(post);
+        } else {
+            self.open_resolved(code, Load::ViewPost, helper).await?;
+        }
+        self.viewer = Some(viewer);
+        Ok(())
+    }
+
+    async fn open_resolved(
+        &mut self,
+        code: &str,
+        load: Load,
+        helper: &mut Helper,
+    ) -> io::Result<()> {
+        if let Some(pending) = &mut self.pending
+            && let Work::Resolve {
+                code: current,
+                load: purpose,
+            } = &mut pending.work
+            && current == code
+        {
+            *purpose = load;
+            self.status = load.status().into();
+            return Ok(());
+        }
+        self.cancel(helper).await?;
+        self.resolve(code.to_owned(), load, helper).await
+    }
+
+    pub fn viewer_open(&self) -> bool {
+        self.viewer.is_some()
+    }
+
+    pub async fn viewer_key(
+        &mut self,
+        key: KeyCode,
+        in_terminal: bool,
+        helper: &mut Helper,
+    ) -> io::Result<()> {
+        let Some(viewer) = &mut self.viewer else {
+            return Ok(());
+        };
+        match key {
+            KeyCode::Esc => self.close(helper).await?,
+            KeyCode::Left | KeyCode::Right if let Some(post) = &viewer.post => {
+                let next = if key == KeyCode::Left {
+                    viewer.slide.saturating_sub(1)
+                } else {
+                    (viewer.slide + 1).min(post.media.len().saturating_sub(1))
+                };
+                if next != viewer.slide {
+                    viewer.slide = next;
+                    self.cancel(helper).await?;
+                    self.status.clear();
+                }
+            }
+            KeyCode::PageUp => viewer.caption_scroll = viewer.caption_scroll.saturating_sub(3),
+            KeyCode::PageDown => viewer.caption_scroll = viewer.caption_scroll.saturating_add(3),
+            KeyCode::Enter | KeyCode::Char('w')
+                if self.external.is_none() && self.pending.is_none() =>
+            {
+                if let Some(video) = viewer.media().and_then(Video::from_media) {
+                    self.download_video(video, in_terminal && key == KeyCode::Enter, helper)
+                        .await?;
+                }
+            }
+            KeyCode::Char('o') if self.external.is_none() => {
+                let mut browser = Command::new("xdg-open");
+                browser.arg(&viewer.url);
+                self.launch(browser, false);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn draw_viewer(&mut self, frame: &mut Frame<'_>, photos: &mut Photos, in_terminal: bool) {
+        let [content, footer] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
+        let viewer = self.viewer.as_mut().expect("viewer is open");
+        let title = viewer.post.as_ref().map_or_else(
+            || " Instagram post ".to_owned(),
+            |post| {
+                format!(
+                    " Instagram post · {}/{} ",
+                    viewer.slide + 1,
+                    post.media.len()
+                )
+            },
+        );
+        let block = Block::bordered().title(title);
+        let inner = block.inner(content);
+        frame.render_widget(block, content);
+        let mut caption_scrolls = false;
+        if let Some(post) = &viewer.post {
+            let caption_lines = if post.caption.is_empty() || inner.height < 6 {
+                Vec::new()
+            } else {
+                textwrap::wrap(&post.caption, usize::from(inner.width.max(1)))
+                    .into_iter()
+                    .map(Line::from)
+                    .collect::<Vec<_>>()
+            };
+            let lines = caption_lines.len() as u16;
+            let caption_height = lines.min(inner.height / 3);
+            caption_scrolls = lines > caption_height;
+            let [image, caption] =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(caption_height)])
+                    .areas(inner);
+            let media = viewer.media();
+            let id = media.and_then(Photos::post_file_id);
+            photos.draw_post(
+                frame,
+                image,
+                id,
+                media.is_some_and(|media| Video::from_media(media).is_some()),
+            );
+            if caption_height > 0 {
+                viewer.caption_scroll = viewer.caption_scroll.min(lines - caption_height);
+                frame.render_widget(
+                    Paragraph::new(caption_lines).scroll((viewer.caption_scroll, 0)),
+                    caption,
+                );
+            }
+        }
+        let mut controls = String::new();
+        if viewer
+            .post
+            .as_ref()
+            .is_some_and(|post| post.media.len() > 1)
+        {
+            controls.push_str("←/→ Slides   ");
+        }
+        if viewer.media().and_then(Video::from_media).is_some() {
+            controls.push_str("Enter Play   ");
+            if in_terminal {
+                controls.push_str("w Play in window   ");
+            }
+        }
+        if caption_scrolls {
+            controls.push_str("PgUp/PgDn Caption   ");
+        }
+        controls.push_str("o Browser   Esc Chat");
+        frame.render_widget(Paragraph::new(self.status().unwrap_or(&controls)), footer);
+    }
+
+    pub fn take_playback(&mut self) -> Option<Playback> {
+        self.playback.take()
+    }
+
+    pub fn playback_finished(&mut self, result: io::Result<std::process::ExitStatus>) {
+        self.status = match result {
+            Ok(status) if status.success() => String::new(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                "Install mpv to play videos".into()
+            }
+            _ if self.viewer.is_some() => {
+                "Terminal playback failed. Press w to play in a window.".into()
+            }
+            _ => "Terminal playback failed. Try Play in window.".into(),
+        };
     }
 
     pub fn open_browser(&mut self, preview: MediaPreview<'_>) {
@@ -258,17 +515,17 @@ impl SharedMedia {
         }
     }
 
-    async fn resolve(&mut self, code: String, play: bool, helper: &mut Helper) -> io::Result<()> {
+    async fn resolve(&mut self, code: String, load: Load, helper: &mut Helper) -> io::Result<()> {
         let id = helper
             .request("load_post", json!({"network": "instagram", "code": code}))
             .await?;
         self.pending = Some(Pending {
             request: id,
             deadline: Instant::now() + TIMEOUT,
-            work: Work::Resolve { code, play },
+            work: Work::Resolve { code, load },
         });
-        if play {
-            self.status = "Finding reel…".into();
+        if !matches!(load, Load::Thumbnail) {
+            self.status = load.status().into();
         }
         Ok(())
     }
@@ -281,36 +538,56 @@ impl SharedMedia {
             return Ok(false);
         }
         if matches!(pending.work, Work::Resolve { .. }) {
-            let Work::Resolve { code, play } = self.pending.take().expect("matched request").work
+            let Work::Resolve { code, load } = self.pending.take().expect("matched request").work
             else {
                 unreachable!();
             };
             let post = reply
                 .result
                 .as_ref()
-                .and_then(|result| PostReply::deserialize(result).ok());
+                .and_then(|result| PostReply::deserialize(result).ok())
+                .map(|mut reply| {
+                    reply.post.caption = clean(&reply.post.caption, 2400, true);
+                    Rc::new(reply.post)
+                });
             let media = post
                 .as_ref()
-                .map(|post| post.post.media.as_slice())
+                .map(|post| post.media.as_slice())
                 .unwrap_or_default();
-            let resolved = Resolved {
-                video: media.iter().find_map(Video::from_media),
-                thumbnail: media.iter().find_map(|media| {
-                    let image = media.thumbnail.as_ref()?;
-                    (image.file_id > 0).then_some(image.file_id)
-                }),
-            };
-            self.remember(code, resolved);
-            if play {
-                if let Some(video) = resolved.video {
-                    self.download_video(video, helper).await?;
-                } else {
-                    self.status = reply.error.as_ref().map_or_else(
-                        || "Instagram did not provide a playable video".into(),
-                        |error| clean(&error.message, 180, false),
-                    );
+            let video = media.iter().find_map(Video::from_media);
+            let thumbnail = media.iter().find_map(|media| {
+                let image = media.thumbnail.as_ref()?;
+                (!media.view_once && image.file_id > 0).then_some(image.file_id)
+            });
+            match load {
+                Load::Play { in_terminal } => {
+                    if let Some(video) = video {
+                        self.download_video(video, in_terminal, helper).await?;
+                    } else {
+                        self.status =
+                            load_error(reply, "Instagram did not provide a playable video");
+                    }
                 }
+                Load::ViewPost => {
+                    if let (Some(viewer), Some(post)) = (&mut self.viewer, &post)
+                        && !post.media.is_empty()
+                    {
+                        viewer.set_post(post.clone());
+                        self.status.clear();
+                    } else {
+                        self.status = load_error(reply, "Instagram did not provide any media");
+                    }
+                }
+                Load::Thumbnail => {}
             }
+            self.remember(
+                code,
+                Resolved {
+                    video,
+                    thumbnail,
+                    post: post.filter(|post| !post.media.is_empty()),
+                },
+            );
         } else if let Some(error) = &reply.error {
             self.pending = None;
             self.status = clean(&error.message, 180, false);
@@ -327,7 +604,8 @@ impl SharedMedia {
             return Ok(false);
         };
         let id = match &pending.work {
-            Work::Video { file, .. } | Work::Audio { file, .. } => *file,
+            Work::Video { video, .. } => video.file,
+            Work::Audio { file, .. } => *file,
             Work::Resolve { .. } => return Ok(false),
         };
         if id != file.id || (!file.done && file.error.is_none()) {
@@ -348,7 +626,10 @@ impl SharedMedia {
         };
         match pending.work {
             Work::Video {
-                audio: Some(audio), ..
+                video: Video {
+                    audio: Some(audio), ..
+                },
+                in_terminal,
             } => {
                 let id = helper
                     .request("download", json!({"file_id": audio, "priority": "high"}))
@@ -358,12 +639,15 @@ impl SharedMedia {
                     Work::Audio {
                         file: audio,
                         video: path,
+                        in_terminal,
                     },
                     "Downloading audio…",
                 );
             }
-            Work::Video { audio: None, .. } => self.play(&path, None),
-            Work::Audio { video, .. } => self.play(&video, Some(&path)),
+            Work::Video { in_terminal, .. } => self.play(path, None, in_terminal),
+            Work::Audio {
+                video, in_terminal, ..
+            } => self.play(video, Some(path), in_terminal),
             Work::Resolve { .. } => unreachable!("only a download matches a file event"),
         }
         Ok(true)
@@ -375,26 +659,24 @@ impl SharedMedia {
 
     pub async fn close(&mut self, helper: &mut Helper) -> io::Result<()> {
         self.cancel(helper).await?;
+        self.viewer = None;
         self.status.clear();
         Ok(())
     }
 
     pub async fn timeout(&mut self, helper: &mut Helper) -> io::Result<()> {
         let preview = match self.pending.as_ref().map(|pending| &pending.work) {
-            Some(Work::Resolve { code, play: false }) => Some(code.clone()),
+            Some(Work::Resolve {
+                code,
+                load: Load::Thumbnail,
+            }) => Some(code.clone()),
             _ => None,
         };
         self.cancel(helper).await?;
         if let Some(code) = preview {
-            self.remember(
-                code,
-                Resolved {
-                    video: None,
-                    thumbnail: None,
-                },
-            );
+            self.remember(code, Resolved::default());
         } else {
-            self.status = "Loading the video timed out".into();
+            self.status = "Loading the media timed out".into();
         }
         Ok(())
     }
@@ -418,21 +700,19 @@ impl SharedMedia {
         Ok(())
     }
 
-    async fn download_video(&mut self, video: Video, helper: &mut Helper) -> io::Result<()> {
+    async fn download_video(
+        &mut self,
+        video: Video,
+        in_terminal: bool,
+        helper: &mut Helper,
+    ) -> io::Result<()> {
         let id = helper
             .request(
                 "download",
                 json!({"file_id": video.file, "priority": "high"}),
             )
             .await?;
-        self.set_pending(
-            id,
-            Work::Video {
-                file: video.file,
-                audio: video.audio,
-            },
-            "Downloading video…",
-        );
+        self.set_pending(id, Work::Video { video, in_terminal }, "Downloading video…");
         Ok(())
     }
 
@@ -445,8 +725,12 @@ impl SharedMedia {
         self.status = status.into();
     }
 
-    fn play(&mut self, path: &Path, audio: Option<&Path>) {
-        self.launch(video_command(path, audio), true);
+    fn play(&mut self, video: PathBuf, audio: Option<PathBuf>, in_terminal: bool) {
+        if in_terminal {
+            self.playback = Some(Playback { video, audio });
+        } else {
+            self.launch(video_command(&video, audio.as_deref(), false), true);
+        }
     }
 
     fn launch(&mut self, mut command: Command, video: bool) {
@@ -489,16 +773,57 @@ impl SharedMedia {
     }
 }
 
-fn video_command(path: &Path, audio: Option<&Path>) -> Command {
+impl Load {
+    fn status(self) -> &'static str {
+        match self {
+            Self::Thumbnail => "",
+            Self::ViewPost => "Opening post…",
+            Self::Play { .. } => "Finding reel…",
+        }
+    }
+}
+
+fn load_error(reply: &Reply, fallback: &str) -> String {
+    reply.error.as_ref().map_or_else(
+        || fallback.to_owned(),
+        |error| clean(&error.message, 180, false),
+    )
+}
+
+fn shared_slide(url: &str) -> usize {
+    url.split_once('?')
+        .and_then(|(_, query)| query.split('#').next())
+        .and_then(|query| {
+            query
+                .split('&')
+                .find_map(|arg| arg.strip_prefix("img_index="))
+        })
+        .and_then(|index| index.parse::<usize>().ok())
+        .unwrap_or(1)
+        .saturating_sub(1)
+}
+
+fn video_command(path: &Path, audio: Option<&Path>, in_terminal: bool) -> Command {
     let mut command = Command::new("mpv");
     command.args([
         "--no-config",
-        "--terminal=no",
         "--load-scripts=no",
         "--ytdl=no",
         "--access-references=no",
         "--autoload-files=no",
     ]);
+    if in_terminal {
+        command.args([
+            "--vo=kitty",
+            "--vo-kitty-use-shm=yes",
+            "--profile=sw-fast",
+            "--really-quiet",
+            "--term-osd=no",
+            "--osd-level=0",
+        ]);
+    } else {
+        command.arg("--terminal=no");
+    }
     if let Some(audio) = audio {
         let mut option = OsString::from("--audio-file=");
         option.push(audio.as_os_str());

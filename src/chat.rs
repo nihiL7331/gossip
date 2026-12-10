@@ -14,10 +14,12 @@ use crossterm::{
         KeyEventKind, KeyModifiers,
     },
     execute,
+    terminal::{Clear, ClearType, EnterAlternateScreen, enable_raw_mode},
 };
 use futures_util::StreamExt;
 use ratatui::{
     DefaultTerminal, Frame,
+    backend::CrosstermBackend,
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -69,6 +71,8 @@ enum TimelineRow {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MessageAction {
     Play,
+    PlayWindow,
+    OpenPost,
     OpenInstagram,
     Reply,
     React,
@@ -95,6 +99,7 @@ struct Chat {
     composers: HashMap<i64, Composer>,
     message_focus: Option<MessageFocus>,
     message_request: Option<(u64, i64)>,
+    terminal_video: bool,
     editing: bool,
 }
 
@@ -178,6 +183,7 @@ async fn run(
     let mut keys = EventStream::new();
     let mut chat = Chat {
         status: "Connecting…".into(),
+        terminal_video: cfg!(unix) && photos.supports_images(),
         ..Chat::default()
     };
     let mut login_requests = Vec::new();
@@ -209,7 +215,11 @@ async fn run(
                     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
                         return Ok(());
                     }
-                    if chat.message_focus.is_some() {
+                    if shared_media.viewer_open() {
+                        if key.kind == KeyEventKind::Press || key.code != KeyCode::Enter {
+                            shared_media.viewer_key(key.code, chat.terminal_video, helper).await?;
+                        }
+                    } else if chat.message_focus.is_some() {
                         chat.message_key(key, helper, &mut shared_media).await?;
                     } else if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
                         chat.history.scroll(key.code == KeyCode::PageUp, chat.history_request.is_some());
@@ -321,6 +331,26 @@ async fn run(
                     }
                 }
             },
+        }
+
+        if let Some(playback) = shared_media.take_playback() {
+            // mpv owns the terminal until it exits, including input and graphics.
+            drop(keys);
+            execute!(std::io::stdout(), DisableBracketedPaste)?;
+            terminal.show_cursor()?;
+            ratatui::try_restore()?;
+            let result = playback.run().await;
+            enable_raw_mode()?;
+            execute!(
+                std::io::stdout(),
+                EnterAlternateScreen,
+                EnableBracketedPaste,
+                Clear(ClearType::All),
+            )?;
+            *terminal = DefaultTerminal::new(CrosstermBackend::new(std::io::stdout()))?;
+            photos.reset_protocols();
+            keys = EventStream::new();
+            shared_media.playback_finished(result);
         }
 
         let selected = chat.selected_room();
@@ -486,6 +516,8 @@ impl Chat {
             (
                 Some(
                     action @ (MessageAction::Play
+                    | MessageAction::PlayWindow
+                    | MessageAction::OpenPost
                     | MessageAction::OpenInstagram
                     | MessageAction::Reply
                     | MessageAction::React
@@ -505,19 +537,28 @@ impl Chat {
                 };
                 self.set_message_action(Some(actions[next]));
             }
-            (Some(MessageAction::Play | MessageAction::OpenInstagram), KeyCode::Enter)
-                if pressed =>
-            {
+            (
+                Some(
+                    action @ (MessageAction::Play
+                    | MessageAction::PlayWindow
+                    | MessageAction::OpenPost
+                    | MessageAction::OpenInstagram),
+                ),
+                KeyCode::Enter,
+            ) if pressed => {
                 if let Some(preview) = self
                     .history
                     .messages
                     .get(&id)
                     .and_then(MediaPreview::from_message)
                 {
-                    if action == Some(MessageAction::Play) {
-                        shared_media.open(preview, helper).await?;
-                    } else {
-                        shared_media.open_browser(preview);
+                    match action {
+                        MessageAction::OpenPost => shared_media.view_post(preview, helper).await?,
+                        MessageAction::OpenInstagram => shared_media.open_browser(preview),
+                        _ => {
+                            let in_terminal = self.terminal_video && action == MessageAction::Play;
+                            shared_media.open(preview, in_terminal, helper).await?;
+                        }
                     }
                 }
                 self.set_message_action(None);
@@ -603,7 +644,9 @@ impl Chat {
             .and_then(MediaPreview::from_message);
         let mut actions = Vec::new();
         if let Some(preview) = preview {
-            actions.push(if preview.can_play() {
+            actions.push(if preview.is_post() {
+                MessageAction::OpenPost
+            } else if preview.can_play() {
                 MessageAction::Play
             } else {
                 MessageAction::OpenInstagram
@@ -616,8 +659,16 @@ impl Chat {
         if self.can_delete(id) {
             actions.push(MessageAction::Delete);
         }
-        if preview.is_some_and(|preview| preview.has_link() && preview.can_play()) {
+        if preview
+            .is_some_and(|preview| preview.has_link() && (preview.can_play() || preview.is_post()))
+        {
             actions.push(MessageAction::OpenInstagram);
+        }
+        if preview.is_some_and(|preview| preview.is_post() && preview.has_video()) {
+            actions.push(MessageAction::Play);
+        }
+        if self.terminal_video && preview.is_some_and(MediaPreview::can_play) {
+            actions.push(MessageAction::PlayWindow);
         }
         actions
     }
@@ -936,6 +987,10 @@ impl Chat {
     fn draw(&mut self, frame: &mut Frame<'_>, photos: &mut Photos, shared_media: &mut SharedMedia) {
         photos.begin_frame();
         shared_media.begin_frame();
+        if shared_media.viewer_open() {
+            shared_media.draw_viewer(frame, photos, self.terminal_video);
+            return;
+        }
         let [content, footer] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
         let conversation = if self.editing {
@@ -1281,6 +1336,8 @@ impl Chat {
             .map(|(index, choice)| {
                 let label = match choice {
                     MessageAction::Play => " Play ",
+                    MessageAction::PlayWindow => " Play in window ",
+                    MessageAction::OpenPost => " Open post ",
                     MessageAction::Reply => " Reply ",
                     MessageAction::React => " React ",
                     MessageAction::Delete => " Delete ",
@@ -1626,7 +1683,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_post_opens_in_instagram_and_keeps_message_actions() {
+    fn a_shared_post_opens_in_the_viewer_and_keeps_message_actions() {
         let url = "https://www.instagram.com/p/ABC123/?img_index=2";
         let mut message: Message = serde_json::from_value(json!({
             "id": 20, "chat_id": 1, "outgoing": true, "deletable": true, "text": url
@@ -1650,10 +1707,11 @@ mod tests {
         assert!(
             chat.message_actions(20)
                 == [
-                    MessageAction::OpenInstagram,
+                    MessageAction::OpenPost,
                     MessageAction::Reply,
                     MessageAction::React,
                     MessageAction::Delete,
+                    MessageAction::OpenInstagram,
                 ]
         );
     }
