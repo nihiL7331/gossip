@@ -1008,6 +1008,7 @@ impl Chat {
                 let selected = self.selected_room();
                 chat.title = clean(&chat.title, 255, false);
                 if let Some(room) = self.rooms.iter_mut().find(|room| room.id == chat.id) {
+                    chat.read_outbox = chat.read_outbox.max(room.read_outbox);
                     *room = chat;
                 } else {
                     self.rooms.push(chat);
@@ -1023,15 +1024,20 @@ impl Chat {
             }
             helper::Event::Read {
                 chat_id,
-                unread: Some(unread),
+                unread,
+                outbox,
             } => {
-                if let Some(room) = self.rooms.iter_mut().find(|room| room.id == chat_id)
-                    && room.unread != unread
-                {
-                    room.unread = unread;
-                } else {
+                let Some(room) = self.rooms.iter_mut().find(|room| room.id == chat_id) else {
                     return false;
+                };
+                let unread_changed = unread.is_some_and(|unread| unread != room.unread);
+                if let Some(unread) = unread {
+                    room.unread = unread;
                 }
+                let previous = room.read_outbox;
+                room.read_outbox = previous.max(outbox.unwrap_or_default());
+                return unread_changed
+                    || (room.read_outbox != previous && self.timeline == Some(chat_id));
             }
             helper::Event::User { user } => {
                 self.users.insert(user.id, clean(&user.name, 255, false));
@@ -1382,9 +1388,9 @@ impl Chat {
                     let mut previous_side = None;
                     for message in self.history.messages.values() {
                         let side = message.service.is_none().then_some(message.outgoing);
-                        if let Some(outgoing) = side
+                        if side == Some(false)
                             && previous_side == side
-                            && (outgoing || room.kind == ConversationKind::Direct)
+                            && room.kind == ConversationKind::Direct
                         {
                             lines.push((
                                 LinePosition {
@@ -1460,6 +1466,7 @@ impl Chat {
                         lines.extend(
                             reaction_lines(message, usize::from(inner.width))
                                 .into_iter()
+                                .chain(delivery_marker(message, room.read_outbox))
                                 .enumerate()
                                 .map(|(index, line)| {
                                     (
@@ -1813,6 +1820,18 @@ fn selectable(message: &Message) -> bool {
     message.id > 0 && message.service.is_none()
 }
 
+fn delivery_marker(message: &Message, read_outbox: i64) -> Option<Line<'static>> {
+    if !message.outgoing || message.state != MessageState::Sent || !selectable(message) {
+        return None;
+    }
+    let marker = if message.id <= read_outbox {
+        Line::styled("Read", Color::Cyan)
+    } else {
+        Line::styled("Sent", Modifier::DIM)
+    };
+    Some(marker.right_aligned())
+}
+
 fn message_snippet(message: &Message) -> String {
     if let Some(preview) =
         MediaPreview::from_message(message).filter(|preview| preview.preview_only)
@@ -2061,6 +2080,7 @@ mod tests {
             order: 0,
             encrypted: false,
             unread: 0,
+            read_outbox: 0,
         };
         let mut chat = Chat {
             rooms: vec![room],
@@ -2299,10 +2319,61 @@ mod tests {
         chat.update(helper::Event::Read {
             chat_id: 1,
             unread: Some(0),
+            outbox: None,
         });
         chat.select_room(1);
         chat.select_unread(false);
         assert_eq!(chat.selected_room(), Some(2));
+    }
+
+    #[test]
+    fn outgoing_markers_follow_the_read_position_without_reverting_on_stale_updates() {
+        let mut chat = Chat {
+            timeline: Some(1),
+            ..Chat::default()
+        };
+        let snapshot = |read_outbox| {
+            serde_json::from_value(json!({
+                "event": "chat",
+                "chat": {"id": 1, "network": "messenger", "title": "Room", "kind": "dm", "read_outbox": read_outbox}
+            }))
+            .unwrap()
+        };
+        let message = |id, outgoing, state| {
+            serde_json::from_value(
+                json!({"id": id, "chat_id": 1, "outgoing": outgoing, "state": state}),
+            )
+            .unwrap()
+        };
+        let outgoing = message(11, true, "sent");
+        chat.update(snapshot(10));
+        let position = chat.rooms[0].read_outbox;
+        let sent = delivery_marker(&outgoing, position).unwrap();
+        assert_eq!(sent.spans[0].content, "Sent");
+        assert_eq!(sent.alignment, Some(Alignment::Right));
+        assert_eq!(
+            delivery_marker(&message(10, true, "sent"), position)
+                .unwrap()
+                .spans[0]
+                .content,
+            "Read"
+        );
+        assert!(delivery_marker(&message(10, false, "sent"), position).is_none());
+        assert!(delivery_marker(&message(-1, true, "pending"), position).is_none());
+
+        assert!(chat.update(helper::Event::Read {
+            chat_id: 1,
+            unread: None,
+            outbox: Some(11)
+        }));
+        assert!(!chat.update(helper::Event::Read {
+            chat_id: 1,
+            unread: None,
+            outbox: Some(10)
+        }));
+        chat.update(snapshot(10));
+        let read = delivery_marker(&outgoing, chat.rooms[0].read_outbox).unwrap();
+        assert_eq!(read.spans[0].content, "Read");
     }
 
     #[test]

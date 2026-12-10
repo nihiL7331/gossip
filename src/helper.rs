@@ -67,6 +67,8 @@ pub struct Conversation {
     pub encrypted: bool,
     #[serde(default)]
     pub unread: u64,
+    #[serde(default)]
+    pub read_outbox: i64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -217,6 +219,7 @@ pub enum Event {
     Read {
         chat_id: i64,
         unread: Option<u64>,
+        outbox: Option<i64>,
     },
     User {
         user: User,
