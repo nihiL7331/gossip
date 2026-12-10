@@ -40,7 +40,8 @@ use crate::{
     shared_media::{MediaPreview, SharedMedia},
 };
 
-const BROWSE_CONTROLS: &str = "↑/↓ Chats   Enter Write   PgUp/PgDn Scroll   End Latest   q Quit";
+const BROWSE_CONTROLS: &str =
+    "↑/↓ Chats   n/N Unread   Enter Write   PgUp/PgDn Scroll   End Latest   q Quit";
 const OUTGOING_BACKGROUND: Color = Color::Rgb(26, 91, 83);
 const INCOMING_BACKGROUND: Color = Color::Rgb(49, 56, 69);
 const REACTION_EMOJI: [&str; 8] = ["👍", "❤️", "😂", "😮", "😢", "😡", "😍", "🔥"];
@@ -250,6 +251,9 @@ async fn run(
                             KeyCode::Char('q') => return Ok(()),
                             KeyCode::Up | KeyCode::Char('k') => chat.select_room(-1),
                             KeyCode::Down | KeyCode::Char('j') => chat.select_room(1),
+                            KeyCode::Char('n' | 'N') if key.kind == KeyEventKind::Press => {
+                                chat.select_unread(key.code == KeyCode::Char('N'));
+                            }
                             KeyCode::Enter | KeyCode::Right | KeyCode::Char('i')
                                 if key.kind == KeyEventKind::Press && chat.timeline.is_some() => {
                                 chat.editing = true;
@@ -394,6 +398,29 @@ impl Chat {
             let next = selected
                 .saturating_add_signed(step)
                 .min(self.rooms.len().saturating_sub(1));
+            self.selected.select(Some(next));
+        }
+    }
+
+    fn select_unread(&mut self, backwards: bool) {
+        let count = self.rooms.len();
+        if count == 0 {
+            return;
+        }
+        let current = self
+            .selected
+            .selected()
+            .unwrap_or(if backwards { 0 } else { count - 1 });
+        if let Some(next) = (1..=count)
+            .map(|step| {
+                if backwards {
+                    (current + count - step) % count
+                } else {
+                    (current + step) % count
+                }
+            })
+            .find(|&index| self.rooms[index].unread > 0)
+        {
             self.selected.select(Some(next));
         }
     }
@@ -775,6 +802,18 @@ impl Chat {
                 self.composers.remove(&chat_id);
                 self.reselect(selected);
             }
+            helper::Event::Read {
+                chat_id,
+                unread: Some(unread),
+            } => {
+                if let Some(room) = self.rooms.iter_mut().find(|room| room.id == chat_id)
+                    && room.unread != unread
+                {
+                    room.unread = unread;
+                } else {
+                    return false;
+                }
+            }
             helper::Event::User { user } => {
                 self.users.insert(user.id, clean(&user.name, 255, false));
                 return self.history.messages.values().any(|message| {
@@ -1023,7 +1062,15 @@ impl Chat {
                     Network::Instagram => "IG",
                     Network::Other => "",
                 };
-                format!("[{network}] {}", room.title)
+                let mut spans = vec![Span::raw(format!("[{network}] "))];
+                if room.unread > 0 {
+                    spans.push(Span::styled(
+                        format!("{} · ", room.unread),
+                        Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                spans.push(Span::raw(room.title.as_str()));
+                Line::from(spans)
             }))
             .block(Block::bordered().title(Line::styled(" Chats ", Modifier::BOLD)))
             .highlight_symbol("› ")
@@ -1295,7 +1342,7 @@ impl Chat {
         } else if let Some(page) = loading.filter(|page| *page != Page::Latest) {
             page.loading_text()
         } else if self.history.at_start && !self.editing {
-            "Start of available history   PgDn Newer   End Latest"
+            "Start of available history   PgDn Newer   End Latest   n/N Unread"
         } else if self.editing && has_reply {
             "↑ Messages   Enter Send   Ctrl+R Clear reply   PgUp/PgDn Scroll   Esc Chats"
         } else if self.editing {
@@ -1633,6 +1680,7 @@ mod tests {
             network: Network::Instagram,
             title: "Alice".into(),
             kind: ConversationKind::Direct,
+            unread: 0,
         };
         let mut chat = Chat {
             rooms: vec![room],
@@ -1766,6 +1814,48 @@ mod tests {
         assert!(!chat.message_actions(21).contains(&MessageAction::OpenImage));
         chat.kitty_graphics = false;
         assert!(!chat.message_actions(20).contains(&MessageAction::OpenImage));
+    }
+
+    #[test]
+    fn unread_navigation_wraps_and_uses_the_helpers_latest_count() {
+        let mut chat = Chat::default();
+        for (id, unread) in [(1, 2), (2, 0), (3, 5)] {
+            let event = serde_json::from_value(json!({
+                "event": "chat",
+                "chat": {"id": id, "network": "instagram", "title": "Room", "kind": "dm", "unread": unread}
+            }))
+            .unwrap();
+            chat.update(event);
+        }
+
+        assert_eq!(chat.selected_room(), Some(1));
+        chat.select_unread(false);
+        assert_eq!(chat.selected_room(), Some(3));
+        chat.select_unread(false);
+        assert_eq!(chat.selected_room(), Some(1));
+        chat.select_unread(true);
+        assert_eq!(chat.selected_room(), Some(3));
+
+        let outbox =
+            serde_json::from_value(json!({"event": "read", "chat_id": 3, "outbox": 42})).unwrap();
+        assert!(!chat.update(outbox));
+        assert_eq!(chat.rooms[2].unread, 5);
+        let inbox = serde_json::from_value(json!({
+            "event": "read", "chat_id": 3, "inbox": 43, "unread": 0
+        }))
+        .unwrap();
+        assert!(chat.update(inbox));
+        assert_eq!(chat.selected_room(), Some(3));
+
+        chat.select_unread(false);
+        assert_eq!(chat.selected_room(), Some(1));
+        chat.update(helper::Event::Read {
+            chat_id: 1,
+            unread: Some(0),
+        });
+        chat.select_room(1);
+        chat.select_unread(false);
+        assert_eq!(chat.selected_room(), Some(2));
     }
 
     #[test]

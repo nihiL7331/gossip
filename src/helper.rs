@@ -51,6 +51,8 @@ pub struct Conversation {
     pub network: Network,
     pub title: String,
     pub kind: ConversationKind,
+    #[serde(default)]
+    pub unread: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -166,6 +168,10 @@ pub enum Event {
     },
     ChatRemoved {
         chat_id: i64,
+    },
+    Read {
+        chat_id: i64,
+        unread: Option<u64>,
     },
     User {
         user: User,
