@@ -42,6 +42,7 @@ const BROWSE_CONTROLS: &str =
     "↑/↓ Chats   Enter Write   PgUp/PgDn Scroll   v Reels   End Latest   q Quit";
 const OUTGOING_BACKGROUND: Color = Color::Rgb(26, 91, 83);
 const INCOMING_BACKGROUND: Color = Color::Rgb(49, 56, 69);
+const REACTION_EMOJI: [&str; 8] = ["👍", "❤️", "😂", "😮", "😢", "😡", "😍", "🔥"];
 
 #[derive(Deserialize)]
 struct SendReceipt {
@@ -66,7 +67,9 @@ enum TimelineRow {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MessageAction {
     Reply,
+    React,
     Delete,
+    PickReaction(usize),
     ConfirmDelete,
 }
 
@@ -87,7 +90,7 @@ struct Chat {
     status: String,
     composers: HashMap<i64, Composer>,
     message_focus: Option<MessageFocus>,
-    delete_request: Option<(u64, i64)>,
+    message_request: Option<(u64, i64)>,
     editing: bool,
 }
 
@@ -313,7 +316,7 @@ async fn run(
                         if let Some(error) = reply.error {
                             chat.status = clean(&error.message, 255, false);
                         }
-                    } else if !chat.finish_delete(&reply) && !photos.handle_reply(&reply)
+                    } else if !chat.finish_message_action(&reply) && !photos.handle_reply(&reply)
                         && !reels.handle_reply(&reply, helper).await?
                         && !chat.send_reply(reply)
                     {
@@ -450,6 +453,7 @@ impl Chat {
         let waiting_for_page = focus.moving_older.is_some();
         let pressed = key.kind == KeyEventKind::Press;
         let can_delete = self.can_delete(id);
+        let can_react = self.can_react(id);
         match (action, key.code) {
             (None, KeyCode::Up | KeyCode::Char('k')) => self.move_message(true),
             (None, KeyCode::Down | KeyCode::Char('j')) => self.move_message(false),
@@ -460,17 +464,73 @@ impl Chat {
             (Some(MessageAction::ConfirmDelete), KeyCode::Esc) => {
                 self.set_message_action(Some(MessageAction::Delete));
             }
+            (Some(MessageAction::PickReaction(_)), KeyCode::Esc) => {
+                self.set_message_action(Some(MessageAction::React));
+            }
             (Some(_), KeyCode::Esc) => self.set_message_action(None),
-            (Some(MessageAction::Reply | MessageAction::Delete), KeyCode::Left | KeyCode::Up) => {
-                self.set_message_action(Some(MessageAction::Reply));
+            (
+                Some(MessageAction::PickReaction(index)),
+                KeyCode::Left | KeyCode::Up | KeyCode::Right | KeyCode::Down,
+            ) => {
+                let last = self.reaction_choice_count(id) - 1;
+                let index = index.min(last);
+                let next = if matches!(key.code, KeyCode::Left | KeyCode::Up) {
+                    index.saturating_sub(1)
+                } else {
+                    (index + 1).min(last)
+                };
+                self.set_message_action(Some(MessageAction::PickReaction(next)));
             }
             (
-                Some(MessageAction::Reply | MessageAction::Delete),
-                KeyCode::Right | KeyCode::Down,
-            ) if can_delete => {
-                self.set_message_action(Some(MessageAction::Delete));
+                Some(
+                    action @ (MessageAction::Reply | MessageAction::React | MessageAction::Delete),
+                ),
+                KeyCode::Left | KeyCode::Up | KeyCode::Right | KeyCode::Down,
+            ) => {
+                let actions = self.message_actions(id);
+                let current = actions
+                    .iter()
+                    .position(|choice| *choice == action)
+                    .unwrap_or(0);
+                let next = if matches!(key.code, KeyCode::Left | KeyCode::Up) {
+                    current.saturating_sub(1)
+                } else {
+                    (current + 1).min(actions.len() - 1)
+                };
+                self.set_message_action(Some(actions[next]));
             }
             (Some(MessageAction::Reply), KeyCode::Enter) if pressed => self.reply_to_message(id),
+            (Some(MessageAction::React), KeyCode::Enter) if pressed && can_react => {
+                let current = self.own_reaction(id).and_then(|own| {
+                    REACTION_EMOJI
+                        .iter()
+                        .position(|emoji| same_emoji(own, emoji))
+                });
+                self.set_message_action(Some(MessageAction::PickReaction(current.unwrap_or(0))));
+            }
+            (Some(MessageAction::PickReaction(index)), KeyCode::Enter) if pressed && can_react => {
+                let choice = index.min(self.reaction_choice_count(id) - 1);
+                let emoji = REACTION_EMOJI.get(choice).copied();
+                if let Some(room) = self.timeline
+                    && !emoji
+                        .zip(self.own_reaction(id))
+                        .is_some_and(|(next, own)| same_emoji(next, own))
+                {
+                    let request = helper
+                        .request(
+                            "react",
+                            json!({
+                                "chat_id": room, "message_id": id, "emoji": emoji,
+                            }),
+                        )
+                        .await?;
+                    self.message_request = Some((request, room));
+                    if let Some(composer) = self.composers.get_mut(&room) {
+                        composer.error = None;
+                    }
+                }
+                self.set_message_action(None);
+            }
             (Some(MessageAction::Delete), KeyCode::Enter) if pressed && can_delete => {
                 self.set_message_action(Some(MessageAction::ConfirmDelete));
             }
@@ -484,7 +544,7 @@ impl Chat {
                             }),
                         )
                         .await?;
-                    self.delete_request = Some((request, room));
+                    self.message_request = Some((request, room));
                     self.clear_message_focus();
                 }
             }
@@ -500,12 +560,41 @@ impl Chat {
     }
 
     fn can_delete(&self, id: i64) -> bool {
-        self.delete_request.is_none()
+        self.message_request.is_none()
             && self
                 .history
                 .messages
                 .get(&id)
                 .is_some_and(|message| message.outgoing && message.deletable)
+    }
+
+    fn can_react(&self, id: i64) -> bool {
+        self.message_request.is_none() && self.history.messages.contains_key(&id)
+    }
+
+    fn message_actions(&self, id: i64) -> Vec<MessageAction> {
+        let mut actions = vec![MessageAction::Reply];
+        if self.can_react(id) {
+            actions.push(MessageAction::React);
+        }
+        if self.can_delete(id) {
+            actions.push(MessageAction::Delete);
+        }
+        actions
+    }
+
+    fn own_reaction(&self, id: i64) -> Option<&str> {
+        self.history
+            .messages
+            .get(&id)?
+            .reactions
+            .iter()
+            .find(|reaction| reaction.mine)
+            .map(|reaction| reaction.emoji.as_str())
+    }
+
+    fn reaction_choice_count(&self, id: i64) -> usize {
+        REACTION_EMOJI.len() + usize::from(self.own_reaction(id).is_some())
     }
 
     fn reply_to_message(&mut self, id: i64) {
@@ -527,14 +616,14 @@ impl Chat {
         }
     }
 
-    fn finish_delete(&mut self, reply: &helper::Reply) -> bool {
-        let Some((request, room)) = self.delete_request else {
+    fn finish_message_action(&mut self, reply: &helper::Reply) -> bool {
+        let Some((request, room)) = self.message_request else {
             return false;
         };
         if reply.id != request {
             return false;
         }
-        self.delete_request = None;
+        self.message_request = None;
         if let Some(error) = &reply.error
             && self.rooms.iter().any(|chat| chat.id == room)
         {
@@ -902,6 +991,22 @@ impl Chat {
                                 )
                             }));
                         }
+                        let reaction_row =
+                            text_rows + photo.map_or(0, |_| usize::from(photos::ROWS)) + 1;
+                        lines.extend(
+                            reaction_lines(message, usize::from(inner.width))
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, line)| {
+                                    (
+                                        LinePosition {
+                                            message: message.id,
+                                            row: reaction_row + index,
+                                        },
+                                        TimelineRow::Text(line),
+                                    )
+                                }),
+                        );
                         previous_side = side;
                     }
                     self.history
@@ -992,9 +1097,16 @@ impl Chat {
         let footer_text = if let Some(focus) = &self.message_focus {
             match focus.action {
                 Some(MessageAction::ConfirmDelete) => "y Unsend   Esc Cancel",
+                Some(MessageAction::PickReaction(_)) => "←/→ Emoji   Enter Apply   Esc Back",
                 Some(_) => "←/→ Action   Enter Select   Esc Back",
                 None if focus.moving_older.is_some() => "Loading messages…   Esc Write",
-                None => "↑/↓ Select message   Enter Actions   Esc Write",
+                None if self
+                    .message_request
+                    .is_some_and(|(_, room)| self.timeline == Some(room)) =>
+                {
+                    "Updating message…"
+                }
+                None => send_error.unwrap_or("↑/↓ Select message   Enter Actions   Esc Write"),
             }
         } else if let Some(error) = send_error {
             error
@@ -1023,36 +1135,116 @@ impl Chat {
         id: i64,
         action: MessageAction,
     ) {
-        let block = Block::bordered().title(" Message actions ");
+        let title = if matches!(action, MessageAction::PickReaction(_)) {
+            " React "
+        } else {
+            " Message actions "
+        };
+        let block = Block::bordered().title(title);
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let line = if action == MessageAction::ConfirmDelete {
-            Line::from("Unsend this message for everyone?")
-        } else {
-            let highlight = Style::new().add_modifier(Modifier::REVERSED);
-            let mut items = vec![Span::styled(
-                " Reply ",
-                if action == MessageAction::Reply {
-                    highlight
-                } else {
-                    Style::new()
-                },
-            )];
-            if self.can_delete(id) {
-                items.push(Span::raw("  "));
-                items.push(Span::styled(
-                    " Delete ",
-                    if action == MessageAction::Delete {
+        let highlight = Style::new().add_modifier(Modifier::REVERSED);
+        if let MessageAction::PickReaction(index) = action {
+            let own = self.own_reaction(id);
+            let selected = index.min(self.reaction_choice_count(id) - 1);
+            let mut items: Vec<_> = REACTION_EMOJI
+                .iter()
+                .enumerate()
+                .map(|(index, emoji)| {
+                    let mut style = if index == selected {
                         highlight
                     } else {
                         Style::new()
-                    },
-                ));
+                    };
+                    if own.is_some_and(|own| same_emoji(own, emoji)) {
+                        style = style.add_modifier(Modifier::UNDERLINED);
+                    }
+                    Span::styled(format!(" {emoji} "), style)
+                })
+                .collect();
+            if own.is_some() {
+                let style = if selected == REACTION_EMOJI.len() {
+                    highlight
+                } else {
+                    Style::new()
+                };
+                items.push(Span::styled(" Remove ", style));
             }
-            Line::from(items)
+            let selected_end: usize = items.iter().take(selected + 1).map(Span::width).sum();
+            let offset = selected_end.saturating_sub(usize::from(inner.width)) as u16;
+            frame.render_widget(Paragraph::new(Line::from(items)).scroll((0, offset)), inner);
+            return;
+        }
+        let line = if action == MessageAction::ConfirmDelete {
+            Line::from("Unsend this message for everyone?")
+        } else {
+            Line::from(
+                self.message_actions(id)
+                    .into_iter()
+                    .map(|choice| {
+                        let label = match choice {
+                            MessageAction::Reply => " Reply ",
+                            MessageAction::React => " React ",
+                            MessageAction::Delete => " Delete ",
+                            _ => unreachable!("only top-level actions are listed"),
+                        };
+                        let style = if action == choice {
+                            highlight
+                        } else {
+                            Style::new()
+                        };
+                        Span::styled(label, style)
+                    })
+                    .collect::<Vec<_>>(),
+            )
         };
         frame.render_widget(Paragraph::new(line), inner);
     }
+}
+
+fn same_emoji(left: &str, right: &str) -> bool {
+    let without_presentation = |ch: &char| !matches!(ch, '\u{fe0e}' | '\u{fe0f}');
+    left.chars()
+        .filter(without_presentation)
+        .eq(right.chars().filter(without_presentation))
+}
+
+fn reaction_lines(message: &Message, width: usize) -> Vec<Line<'static>> {
+    let alignment = if message.outgoing {
+        Alignment::Right
+    } else {
+        Alignment::Left
+    };
+    let mut lines = Vec::new();
+    let mut chips = Vec::new();
+    let mut used = 0;
+    for reaction in &message.reactions {
+        let emoji = REACTION_EMOJI
+            .iter()
+            .copied()
+            .find(|emoji| same_emoji(emoji, &reaction.emoji));
+        let emoji = emoji.map_or_else(|| clean(&reaction.emoji, 32, false), str::to_owned);
+        if emoji.trim().is_empty() || reaction.count == 0 {
+            continue;
+        }
+        let style = if reaction.mine {
+            Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            Style::new()
+        };
+        let chip = Span::styled(format!(" {emoji} {} ", reaction.count), style);
+        let size = chip.width();
+        if !chips.is_empty() && used + size > width {
+            lines.push(Line::from(std::mem::take(&mut chips)).alignment(alignment));
+            used = 0;
+        }
+        chips.push(chip);
+        used += size;
+    }
+    if !chips.is_empty() {
+        lines.push(Line::from(chips).alignment(alignment));
+    }
+    lines
 }
 
 fn selectable(message: &Message) -> bool {
@@ -1152,6 +1344,7 @@ mod tests {
             link_preview: None,
             media: None,
             reply_to: None,
+            reactions: Box::default(),
             service: None,
             unsupported: None,
             state: MessageState::Sent,
@@ -1225,6 +1418,7 @@ mod tests {
                 link_preview: None,
                 media: None,
                 reply_to: None,
+                reactions: Box::default(),
                 service: None,
                 unsupported: None,
                 state: MessageState::Sent,
@@ -1284,5 +1478,36 @@ mod tests {
         assert_eq!(lines[0].spans[0].content, "↪ Can you make it?");
         assert_eq!(lines[0].alignment, Some(Alignment::Right));
         assert_eq!(lines[1].spans[1].content, "Yes");
+    }
+
+    #[test]
+    fn reactions_display_counts_and_distinguish_the_owners_emoji() {
+        let message = serde_json::from_value(json!({
+            "id": 20, "chat_id": 1, "outgoing": true, "text": "Great",
+            "reactions": [
+                {"emoji": "❤", "count": 3, "mine": true},
+                {"emoji": "😂", "count": 2, "mine": false}
+            ]
+        }))
+        .unwrap();
+        let lines = reaction_lines(&message, 7);
+
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].alignment, Some(Alignment::Right));
+        assert_eq!(lines[0].spans[0].content, " ❤️ 3 ");
+        assert!(
+            lines[0].spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        assert_eq!(lines[1].spans[0].content, " 😂 2 ");
+        assert!(
+            !lines[1].spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        assert!(same_emoji("❤️", "❤"));
     }
 }

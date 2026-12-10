@@ -76,6 +76,8 @@ pub struct Message {
     pub link_preview: Option<Box<LinkPreview>>,
     pub media: Option<Media>,
     pub reply_to: Option<Box<MessageReply>>,
+    #[serde(default)]
+    pub reactions: Box<[Reaction]>,
     pub service: Option<String>,
     pub unsupported: Option<String>,
     #[serde(default)]
@@ -88,6 +90,13 @@ pub struct MessageReply {
     pub sender_id: Option<i64>,
     #[serde(default)]
     pub text: String,
+}
+
+#[derive(Deserialize)]
+pub struct Reaction {
+    pub emoji: String,
+    pub count: u32,
+    pub mine: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Deserialize)]

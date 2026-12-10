@@ -315,6 +315,7 @@ mod tests {
                     link_preview: None,
                     media: None,
                     reply_to: None,
+                    reactions: Box::default(),
                     service: None,
                     unsupported: None,
                     state: MessageState::Sent,
