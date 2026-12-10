@@ -5,6 +5,7 @@ mod composer;
 mod helper;
 mod history;
 mod photos;
+mod settings;
 mod shared_media;
 mod voice;
 

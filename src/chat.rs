@@ -31,7 +31,7 @@ use serde_json::json;
 use tokio::time::Instant;
 
 use crate::{
-    appearance::{Appearance, DEFAULT_REACTIONS, rgb_color, valid_reaction},
+    appearance::{Appearance, DEFAULT_REACTIONS, bubble_foreground, rgb_color, valid_reaction},
     clipboard::{Clipboard, Paste},
     composer::{Composer, ReplyTarget, Send},
     helper::{
@@ -40,12 +40,13 @@ use crate::{
     },
     history::{History, LinePosition, Page},
     photos::{self, ImageFiles, Photos},
+    settings::{REACTION_KEYS, Settings},
     shared_media::{MediaPreview, SharedMedia},
     voice::{PROGRESS_STEPS, VoiceProgress},
 };
 
 const BROWSE_CONTROLS: &str =
-    "↑/↓ Chats   n/N Unread   Enter Write   PgUp/PgDn Scroll   End Latest   q Quit";
+    "↑/↓ Chats   n/N Unread   Enter Write   t Settings   PgUp/PgDn Scroll   q Quit";
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -190,6 +191,8 @@ struct MessageFocus {
 #[derive(Default)]
 struct Chat {
     appearance: Appearance,
+    settings: Option<Settings>,
+    demo: bool,
     reaction_input: String,
     rooms: Vec<Conversation>,
     selected: ListState,
@@ -276,6 +279,7 @@ pub fn start(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
             photos,
             shared_media,
             appearance,
+            fake,
         ));
         let restore = execute!(std::io::stdout(), DisableBracketedPaste);
         result.and(restore.map_err(Into::into))
@@ -291,11 +295,13 @@ async fn run(
     mut photos: Photos,
     mut shared_media: SharedMedia,
     appearance: Appearance,
+    demo: bool,
 ) -> Result<(), Box<dyn Error>> {
     let mut keys = EventStream::new();
     let mut clipboard = Clipboard::default();
     let mut chat = Chat {
         appearance,
+        demo,
         status: "Connecting…".into(),
         kitty_graphics: photos.supports_images(),
         ..Chat::default()
@@ -348,6 +354,13 @@ async fn run(
                         }
                     } else if chat.history_restore.pin.is_some() {
                         chat.history_restore.key(key, helper).await?;
+                    } else if chat.settings.is_some() {
+                        let room = chat.theme_room();
+                        if let Some(settings) = &mut chat.settings
+                            && settings.key(key, &mut chat.appearance, room)
+                        {
+                            chat.settings = None;
+                        }
                     } else if chat.message_focus.is_some() {
                         chat.message_key(key, helper, &mut shared_media).await?;
                     } else if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
@@ -390,6 +403,8 @@ async fn run(
                     } else {
                         match key.code {
                             KeyCode::Char('q') => return Ok(()),
+                            KeyCode::Char('t') if key.kind == KeyEventKind::Press
+                                && key.modifiers.is_empty() => chat.settings = Some(Settings::new()),
                             KeyCode::Up | KeyCode::Char('k') => chat.select_room(-1),
                             KeyCode::Down | KeyCode::Char('j') => chat.select_room(1),
                             KeyCode::Char('r') if key.kind == KeyEventKind::Press
@@ -404,6 +419,9 @@ async fn run(
                             _ => continue,
                         }
                     }
+                }
+                Some(Event::Paste(text)) if chat.settings.is_some() => {
+                    if let Some(settings) = &mut chat.settings { settings.paste(&text); }
                 }
                 Some(Event::Paste(text)) if chat.message_focus.as_ref().is_some_and(|focus| focus.action == Some(MessageAction::CustomReaction)) => {
                     let emoji = text.trim();
@@ -692,6 +710,14 @@ impl Chat {
         let can_delete = self.can_delete(id);
         let can_react = self.can_react(id);
         match (action, key.code) {
+            (None | Some(MessageAction::PickReaction(_)), KeyCode::Char(digit @ '1'..='9'))
+                if pressed && can_react && key.modifiers.is_empty() =>
+            {
+                let slot = (digit as usize) - ('1' as usize);
+                if let Some(emoji) = self.appearance.reactions.get(slot).cloned() {
+                    self.react(id, Some(&emoji), helper).await?;
+                }
+            }
             (None, KeyCode::Up | KeyCode::Char('k')) => self.move_message(true),
             (None, KeyCode::Down | KeyCode::Char('j')) => self.move_message(false),
             (None, KeyCode::Enter) if pressed && !waiting_for_page => {
@@ -1006,6 +1032,11 @@ impl Chat {
             .and_then(|id| self.rooms.iter().find(|room| room.id == id))
     }
 
+    fn theme_room(&self) -> Option<i64> {
+        // Demo rooms use their own settings even if their helper IDs match a real room.
+        self.timeline.map(|id| if self.demo { -id } else { id })
+    }
+
     fn in_encrypted_messenger_room(&self) -> bool {
         self.current_room()
             .is_some_and(|room| room.network == Network::Messenger && room.encrypted)
@@ -1317,16 +1348,20 @@ impl Chat {
         if !preview.is_some_and(|preview| preview.preview_only)
             && (!inline_image || !body.is_empty())
         {
+            let palette = self.appearance.palette(self.theme_room());
             let background = if message.outgoing {
                 self.current_room()
                     .filter(|room| {
-                        room.network == Network::Messenger && self.appearance.messenger_colors
+                        room.network == Network::Messenger
+                            && self
+                                .theme_room()
+                                .is_some_and(|id| self.appearance.use_messenger_color(id))
                     })
                     .and_then(|room| room.outgoing_bubble_color)
                     .map(|packed| rgb_color(packed as u32))
-                    .unwrap_or(self.appearance.outgoing_bubble)
+                    .unwrap_or(palette.outgoing)
             } else {
-                self.appearance.incoming_bubble
+                palette.incoming
             };
             lines.extend(message_bubble(&body, width, message.outgoing, background));
         }
@@ -1391,6 +1426,17 @@ impl Chat {
             shared_media.draw_viewer(frame, photos, self.terminal_video());
             return;
         }
+        let theme_room = self.theme_room();
+        let room_title = self
+            .rooms
+            .iter()
+            .find(|room| Some(room.id) == self.timeline)
+            .map(|room| room.title.as_str());
+        if let Some(settings) = &mut self.settings {
+            settings.draw(frame, &self.appearance, theme_room, room_title);
+            return;
+        }
+        let outline = self.appearance.palette(theme_room).outline;
         let [content, footer] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
         let conversation = if self.editing {
@@ -1658,7 +1704,7 @@ impl Chat {
                         selected,
                         title,
                         caption: None,
-                        highlight: self.appearance.media_outline,
+                        highlight: outline,
                     },
                 );
             }
@@ -1687,7 +1733,7 @@ impl Chat {
                             selected,
                             title: preview.label(),
                             caption: caption.as_deref(),
-                            highlight: self.appearance.media_outline,
+                            highlight: outline,
                         },
                     );
                 }
@@ -1740,7 +1786,9 @@ impl Chat {
         } else if let Some(focus) = &self.message_focus {
             match focus.action {
                 Some(MessageAction::ConfirmDelete) => "y Unsend   Esc Cancel",
-                Some(MessageAction::PickReaction(_)) => "←/→ Emoji   Enter Apply   Esc Back",
+                Some(MessageAction::PickReaction(_)) => {
+                    "1–9 Quick react   ←/→ Emoji   Enter Apply   Esc Back"
+                }
                 Some(MessageAction::CustomReaction) => {
                     "Type or paste one emoji   Enter Apply   Esc Back"
                 }
@@ -1754,7 +1802,7 @@ impl Chat {
                 }
                 None => send_error
                     .or(shared_media.status())
-                    .unwrap_or("↑/↓ Select message   Enter Actions   Esc Write"),
+                    .unwrap_or("↑/↓ Select message   Enter Actions   1–9 Quick react   Esc Write"),
             }
         } else if self.timeline.is_some_and(|room| clipboard.reading(room)) {
             "Reading clipboard…   Esc Chats"
@@ -1772,9 +1820,9 @@ impl Chat {
             page.loading_text()
         } else if self.history.at_start && !self.editing {
             if restore_offered {
-                "Start of available history   r Restore history   PgDn Newer   End Latest"
+                "Start of available history   r Restore history   t Settings   PgDn Newer"
             } else {
-                "Start of available history   PgDn Newer   End Latest   n/N Unread"
+                "Start of available history   PgDn Newer   t Settings   n/N Unread"
             }
         } else if self.editing && composer.is_some_and(|draft| !draft.attachments.is_empty()) {
             "↑ Messages   Enter Send   Ctrl+X Remove last image   Ctrl+V Paste   Esc Chats"
@@ -1785,7 +1833,7 @@ impl Chat {
         } else if restore.request.is_some() {
             "Checking Messenger PIN…"
         } else if restore_offered {
-            "r Restore history   ↑/↓ Chats   Enter Write   PgUp/PgDn Scroll   q Quit"
+            "r Restore history   t Settings   ↑/↓ Chats   Enter Write   PgUp/PgDn Scroll"
         } else {
             BROWSE_CONTROLS
         };
@@ -1829,7 +1877,12 @@ impl Chat {
                     if own.is_some_and(|own| same_emoji(own, emoji)) {
                         style = style.add_modifier(Modifier::UNDERLINED);
                     }
-                    Span::styled(format!(" {emoji} "), style)
+                    let label = if index < REACTION_KEYS {
+                        format!(" {} {emoji} ", index + 1)
+                    } else {
+                        format!(" {emoji} ")
+                    };
+                    Span::styled(label, style)
                 })
                 .collect();
             let custom = self.appearance.reactions.len();
@@ -2045,15 +2098,9 @@ fn message_bubble(
     } else {
         Alignment::Left
     };
-    let foreground = match background {
-        Color::Rgb(r, g, b)
-            if 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) > 145_000 =>
-        {
-            Color::Black
-        }
-        _ => Color::White,
-    };
-    let style = Style::new().fg(foreground).bg(background);
+    let style = Style::new()
+        .fg(bubble_foreground(background))
+        .bg(background);
     rows.into_iter()
         .map(|row| {
             let left = " ".repeat(padding);

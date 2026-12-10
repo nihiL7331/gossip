@@ -1,22 +1,54 @@
-use std::{env, fs, io, path::PathBuf};
+use std::{collections::BTreeMap, env, fs, io, io::Write, path::PathBuf};
 
 use ratatui::style::Color;
-use serde::{Deserialize, Deserializer, de::Error};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub const OUTGOING_BACKGROUND: Color = Color::Rgb(26, 91, 83);
 pub const INCOMING_BACKGROUND: Color = Color::Rgb(49, 56, 69);
 pub const DEFAULT_REACTIONS: [&str; 8] = ["👍", "❤️", "😂", "😮", "😢", "😡", "😍", "🔥"];
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    Custom,
+    Dusk,
+    Ocean,
+    Forest,
+}
+
+impl Theme {
+    pub const CHOICES: [Self; 4] = [Self::Custom, Self::Dusk, Self::Ocean, Self::Forest];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Custom => "Custom",
+            Self::Dusk => "Dusk",
+            Self::Ocean => "Ocean",
+            Self::Forest => "Forest",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub outgoing: Color,
+    pub incoming: Color,
+    pub outline: Color,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Appearance {
-    #[serde(deserialize_with = "hex_color")]
+    #[serde(deserialize_with = "hex_color", serialize_with = "write_hex_color")]
     pub outgoing_bubble: Color,
-    #[serde(deserialize_with = "hex_color")]
+    #[serde(deserialize_with = "hex_color", serialize_with = "write_hex_color")]
     pub incoming_bubble: Color,
-    #[serde(deserialize_with = "hex_color")]
+    #[serde(deserialize_with = "hex_color", serialize_with = "write_hex_color")]
     pub media_outline: Color,
+    pub theme: Theme,
+    pub conversation_themes: BTreeMap<i64, Theme>,
     pub messenger_colors: bool,
     #[serde(deserialize_with = "reaction_palette")]
     pub reactions: Vec<String>,
@@ -27,7 +59,9 @@ impl Default for Appearance {
         Self {
             outgoing_bubble: OUTGOING_BACKGROUND,
             incoming_bubble: INCOMING_BACKGROUND,
-            media_outline: Color::Cyan,
+            media_outline: rgb_color(0x00ffff),
+            theme: Theme::Custom,
+            conversation_themes: BTreeMap::new(),
             messenger_colors: true,
             reactions: DEFAULT_REACTIONS.into_iter().map(str::to_owned).collect(),
         }
@@ -36,14 +70,9 @@ impl Default for Appearance {
 
 impl Appearance {
     pub fn load() -> io::Result<Self> {
-        let Some(root) = env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        else {
+        let Some(path) = config_path() else {
             return Ok(Self::default());
         };
-        let path = root.join("gossip/config.json");
         match fs::read(&path) {
             Ok(data) => serde_json::from_slice(&data).map_err(|error| {
                 io::Error::new(
@@ -55,16 +84,83 @@ impl Appearance {
             Err(error) => Err(error),
         }
     }
+
+    pub fn save(&self) -> io::Result<()> {
+        let path = config_path().ok_or_else(|| io::Error::other("Set XDG_CONFIG_HOME or HOME"))?;
+        let path = match fs::canonicalize(&path) {
+            Ok(existing) => existing,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => path,
+            Err(error) => return Err(error),
+        };
+        let directory = path.parent().expect("configuration path has a parent");
+        fs::create_dir_all(directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer_pretty(&mut file, self)?;
+        file.write_all(b"\n")?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|error| error.error)?;
+        Ok(())
+    }
+
+    pub fn palette(&self, chat: Option<i64>) -> Palette {
+        let theme = chat
+            .and_then(|id| self.conversation_themes.get(&id).copied())
+            .unwrap_or(self.theme);
+        let (outgoing, incoming, outline) = match theme {
+            Theme::Custom => {
+                return Palette {
+                    outgoing: self.outgoing_bubble,
+                    incoming: self.incoming_bubble,
+                    outline: self.media_outline,
+                };
+            }
+            Theme::Dusk => (0x674978, 0x393246, 0xe9a9dc),
+            Theme::Ocean => (0x285a86, 0x243b52, 0x77d6ff),
+            Theme::Forest => (0x365a3e, 0x333e35, 0xb3df8a),
+        };
+        Palette {
+            outgoing: rgb_color(outgoing),
+            incoming: rgb_color(incoming),
+            outline: rgb_color(outline),
+        }
+    }
+
+    pub fn use_messenger_color(&self, chat: i64) -> bool {
+        self.messenger_colors && !self.conversation_themes.contains_key(&chat)
+    }
+}
+
+fn config_path() -> Option<PathBuf> {
+    env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .map(|root| root.join("gossip/config.json"))
 }
 
 fn hex_color<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Color, D::Error> {
     let value = String::deserialize(deserializer)?;
-    let rgb = value
+    parse_color(&value).ok_or_else(|| D::Error::custom("expected a color in #RRGGBB format"))
+}
+
+fn write_hex_color<S: Serializer>(color: &Color, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&color_hex(*color))
+}
+
+pub fn parse_color(value: &str) -> Option<Color> {
+    value
         .strip_prefix('#')
         .filter(|hex| hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-        .ok_or_else(|| D::Error::custom("expected a color in #RRGGBB format"))?;
-    Ok(rgb_color(rgb))
+        .map(rgb_color)
+}
+
+pub fn color_hex(color: Color) -> String {
+    if let Color::Rgb(r, g, b) = color {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        color.to_string()
+    }
 }
 
 fn reaction_palette<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
@@ -94,6 +190,17 @@ pub fn rgb_color(rgb: u32) -> Color {
     Color::Rgb(r, g, b)
 }
 
+pub fn bubble_foreground(background: Color) -> Color {
+    match background {
+        Color::Rgb(r, g, b)
+            if 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) > 145_000 =>
+        {
+            Color::Black
+        }
+        _ => Color::White,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,5 +214,21 @@ mod tests {
         assert_eq!(appearance.incoming_bubble, INCOMING_BACKGROUND);
         assert_eq!(appearance.reactions, ["🫶🏽", "🇵🇱"]);
         assert!(!valid_reaction("👍👍"));
+    }
+
+    #[test]
+    fn saved_conversation_themes_override_only_the_selected_chat() {
+        let appearance = Appearance {
+            theme: Theme::Dusk,
+            conversation_themes: BTreeMap::from([(1, Theme::Forest), (-1, Theme::Custom)]),
+            ..Appearance::default()
+        };
+        let data = serde_json::to_string(&appearance).unwrap();
+        let saved: Appearance = serde_json::from_str(&data).unwrap();
+        assert_eq!(saved.palette(Some(1)).outgoing, rgb_color(0x365a3e));
+        assert_eq!(saved.palette(Some(-1)).outgoing, OUTGOING_BACKGROUND);
+        assert_eq!(saved.palette(Some(2)).outgoing, rgb_color(0x674978));
+        assert!(!saved.use_messenger_color(1));
+        assert!(saved.use_messenger_color(2));
     }
 }
