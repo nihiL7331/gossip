@@ -1,0 +1,35 @@
+diff --git a/helper/internal/instagram/chats.go b/helper/internal/instagram/chats.go
+index b64fc55..0fca5a1 100644
+--- a/helper/internal/instagram/chats.go
++++ b/helper/internal/instagram/chats.go
+@@ -43,6 +43,7 @@ type chat struct {
+ 	title     string // a group's own title
+ 	photoURL  string // a group's picture
+ 	members   []int64
++	nicknames []slidetypes.Nickname
+ 	muted     bool
+ 	request   bool
+ 	inputMode int
+@@ -215,6 +216,9 @@ func (b *Instagram) upsertThread(t *slidetypes.ThreadInfo, full bool) *chat {
+ 		c.members = members
+ 	}
+ 	c.group = t.IsGroup || len(t.Users) > 1
++	if t.Nicknames != nil {
++		c.nicknames = t.Nicknames
++	}
+ 	c.title = t.ThreadTitle
+ 	if c.group {
+ 		c.photoURL = t.ThreadImageURL
+@@ -360,6 +364,12 @@ func (b *Instagram) chatObject(c *chat) proto.Chat {
+ 		ch.Photo = b.avatar(c.photoURL)
+ 	} else if p := b.other(c); p != nil {
+ 		ch.UserID = p.id
++		for _, entry := range c.nicknames {
++			if entry.EIMUID == p.fbid || (entry.IGID != "" && entry.IGID == p.igid) {
++				ch.Nickname = entry.Nickname
++				break
++			}
++		}
+ 		ch.Photo = b.avatar(p.photoURL)
+ 	}
+ 	if c.last != nil {
