@@ -24,7 +24,7 @@ use tokio::{
 
 use crate::{
     helper::{DownloadedFile, Helper, Media, Message, Reply, clean, local_file},
-    photos::Photos,
+    photos::{PhotoFiles, Photos},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -165,6 +165,11 @@ struct PostViewer {
     url: String,
 }
 
+enum Viewer {
+    Post(PostViewer),
+    Photo(PhotoFiles),
+}
+
 impl PostViewer {
     fn media(&self) -> Option<&Media> {
         self.post.as_ref()?.media.get(self.slide)
@@ -230,7 +235,7 @@ pub struct SharedMedia {
     pending: Option<Pending>,
     external: Option<(Child, bool)>,
     playback: Option<Playback>,
-    viewer: Option<PostViewer>,
+    viewer: Option<Viewer>,
     status: String,
 }
 
@@ -342,7 +347,14 @@ impl SharedMedia {
         } else {
             self.open_resolved(code, Load::ViewPost, helper).await?;
         }
-        self.viewer = Some(viewer);
+        self.viewer = Some(Viewer::Post(viewer));
+        Ok(())
+    }
+
+    pub async fn view_photo(&mut self, files: PhotoFiles, helper: &mut Helper) -> io::Result<()> {
+        self.cancel(helper).await?;
+        self.status.clear();
+        self.viewer = Some(Viewer::Photo(files));
         Ok(())
     }
 
@@ -377,11 +389,13 @@ impl SharedMedia {
         in_terminal: bool,
         helper: &mut Helper,
     ) -> io::Result<()> {
-        let Some(viewer) = &mut self.viewer else {
+        if key == KeyCode::Esc {
+            return self.close(helper).await;
+        }
+        let Some(Viewer::Post(viewer)) = &mut self.viewer else {
             return Ok(());
         };
         match key {
-            KeyCode::Esc => self.close(helper).await?,
             KeyCode::Left | KeyCode::Right if let Some(post) = &viewer.post => {
                 let next = if key == KeyCode::Left {
                     viewer.slide.saturating_sub(1)
@@ -417,7 +431,14 @@ impl SharedMedia {
     pub fn draw_viewer(&mut self, frame: &mut Frame<'_>, photos: &mut Photos, in_terminal: bool) {
         let [content, footer] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
-        let viewer = self.viewer.as_mut().expect("viewer is open");
+        let viewer = match self.viewer.as_mut().expect("viewer is open") {
+            Viewer::Photo(files) => {
+                photos.draw_fullscreen(frame, content, *files);
+                frame.render_widget(Paragraph::new("Esc Chat"), footer);
+                return;
+            }
+            Viewer::Post(viewer) => viewer,
+        };
         let title = viewer.post.as_ref().map_or_else(
             || " Instagram post ".to_owned(),
             |post| {
@@ -569,7 +590,7 @@ impl SharedMedia {
                     }
                 }
                 Load::ViewPost => {
-                    if let (Some(viewer), Some(post)) = (&mut self.viewer, &post)
+                    if let (Some(Viewer::Post(viewer)), Some(post)) = (&mut self.viewer, &post)
                         && !post.media.is_empty()
                     {
                         viewer.set_post(post.clone());

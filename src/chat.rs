@@ -36,7 +36,7 @@ use crate::{
         MessageState, Network, clean,
     },
     history::{History, LinePosition, Page},
-    photos::{self, Photos},
+    photos::{self, PhotoFiles, Photos},
     shared_media::{MediaPreview, SharedMedia},
 };
 
@@ -73,6 +73,7 @@ enum MessageAction {
     Play,
     PlayWindow,
     OpenPost,
+    OpenImage,
     OpenInstagram,
     Reply,
     React,
@@ -99,7 +100,7 @@ struct Chat {
     composers: HashMap<i64, Composer>,
     message_focus: Option<MessageFocus>,
     message_request: Option<(u64, i64)>,
-    terminal_video: bool,
+    kitty_graphics: bool,
     editing: bool,
 }
 
@@ -183,7 +184,7 @@ async fn run(
     let mut keys = EventStream::new();
     let mut chat = Chat {
         status: "Connecting…".into(),
-        terminal_video: cfg!(unix) && photos.supports_images(),
+        kitty_graphics: photos.supports_images(),
         ..Chat::default()
     };
     let mut login_requests = Vec::new();
@@ -217,7 +218,7 @@ async fn run(
                     }
                     if shared_media.viewer_open() {
                         if key.kind == KeyEventKind::Press || key.code != KeyCode::Enter {
-                            shared_media.viewer_key(key.code, chat.terminal_video, helper).await?;
+                            shared_media.viewer_key(key.code, chat.terminal_video(), helper).await?;
                         }
                     } else if chat.message_focus.is_some() {
                         chat.message_key(key, helper, &mut shared_media).await?;
@@ -518,6 +519,7 @@ impl Chat {
                     action @ (MessageAction::Play
                     | MessageAction::PlayWindow
                     | MessageAction::OpenPost
+                    | MessageAction::OpenImage
                     | MessageAction::OpenInstagram
                     | MessageAction::Reply
                     | MessageAction::React
@@ -556,10 +558,22 @@ impl Chat {
                         MessageAction::OpenPost => shared_media.view_post(preview, helper).await?,
                         MessageAction::OpenInstagram => shared_media.open_browser(preview),
                         _ => {
-                            let in_terminal = self.terminal_video && action == MessageAction::Play;
+                            let in_terminal =
+                                self.terminal_video() && action == MessageAction::Play;
                             shared_media.open(preview, in_terminal, helper).await?;
                         }
                     }
+                }
+                self.set_message_action(None);
+            }
+            (Some(MessageAction::OpenImage), KeyCode::Enter) if pressed => {
+                if let Some(files) = self
+                    .history
+                    .messages
+                    .get(&id)
+                    .and_then(PhotoFiles::from_message)
+                {
+                    shared_media.view_photo(files, helper).await?;
                 }
                 self.set_message_action(None);
             }
@@ -637,12 +651,12 @@ impl Chat {
     }
 
     fn message_actions(&self, id: i64) -> Vec<MessageAction> {
-        let preview = self
-            .history
-            .messages
-            .get(&id)
-            .and_then(MediaPreview::from_message);
+        let message = self.history.messages.get(&id);
+        let preview = message.and_then(MediaPreview::from_message);
         let mut actions = Vec::new();
+        if self.kitty_graphics && message.and_then(PhotoFiles::from_message).is_some() {
+            actions.push(MessageAction::OpenImage);
+        }
         if let Some(preview) = preview {
             actions.push(if preview.is_post() {
                 MessageAction::OpenPost
@@ -667,10 +681,14 @@ impl Chat {
         if preview.is_some_and(|preview| preview.is_post() && preview.has_video()) {
             actions.push(MessageAction::Play);
         }
-        if self.terminal_video && preview.is_some_and(MediaPreview::can_play) {
+        if self.terminal_video() && preview.is_some_and(MediaPreview::can_play) {
             actions.push(MessageAction::PlayWindow);
         }
         actions
+    }
+
+    fn terminal_video(&self) -> bool {
+        cfg!(unix) && self.kitty_graphics
     }
 
     fn own_reaction(&self, id: i64) -> Option<&str> {
@@ -988,7 +1006,7 @@ impl Chat {
         photos.begin_frame();
         shared_media.begin_frame();
         if shared_media.viewer_open() {
-            shared_media.draw_viewer(frame, photos, self.terminal_video);
+            shared_media.draw_viewer(frame, photos, self.terminal_video());
             return;
         }
         let [content, footer] =
@@ -1338,6 +1356,7 @@ impl Chat {
                     MessageAction::Play => " Play ",
                     MessageAction::PlayWindow => " Play in window ",
                     MessageAction::OpenPost => " Open post ",
+                    MessageAction::OpenImage => " Open image ",
                     MessageAction::Reply => " Reply ",
                     MessageAction::React => " React ",
                     MessageAction::Delete => " Delete ",
@@ -1714,6 +1733,27 @@ mod tests {
                     MessageAction::OpenInstagram,
                 ]
         );
+    }
+
+    #[test]
+    fn a_chat_photo_opens_from_message_actions_when_kitty_is_available() {
+        let mut chat = Chat {
+            kitty_graphics: true,
+            ..Chat::default()
+        };
+        for (id, view_once) in [(20, false), (21, true)] {
+            let message = serde_json::from_value(json!({
+                "id": id, "chat_id": 1, "outgoing": false,
+                "media": {"kind": "photo", "file_id": 12, "view_once": view_once}
+            }))
+            .unwrap();
+            chat.history.insert_live(message);
+        }
+
+        assert!(chat.message_actions(20)[0] == MessageAction::OpenImage);
+        assert!(!chat.message_actions(21).contains(&MessageAction::OpenImage));
+        chat.kitty_graphics = false;
+        assert!(!chat.message_actions(20).contains(&MessageAction::OpenImage));
     }
 
     #[test]

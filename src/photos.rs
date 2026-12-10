@@ -16,6 +16,7 @@ use ratatui::{
     widgets::Paragraph,
 };
 use ratatui_image::{
+    Resize,
     picker::{Picker, ProtocolType, cap_parser::QueryStdioOptions},
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
@@ -31,6 +32,8 @@ const CARD_COLUMNS: u16 = 18;
 const CACHE_SIZE: usize = 8;
 const FAILED_LIMIT: usize = 96;
 const FILE_LIMIT: u64 = 20 * 1024 * 1024;
+const PREVIEW_EDGE: u32 = 512;
+const FULLSCREEN_EDGE: u32 = 1280;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(45);
 
 pub struct PreviewCard<'a> {
@@ -42,14 +45,51 @@ pub struct PreviewCard<'a> {
     pub caption: Option<&'a str>,
 }
 
+#[derive(Clone, Copy)]
+pub struct PhotoFiles {
+    original: Option<i32>,
+    thumbnail: Option<i32>,
+}
+
+impl PhotoFiles {
+    pub fn from_message(message: &Message) -> Option<Self> {
+        let media = message.media.as_ref()?;
+        if media.kind != "photo" || media.view_once {
+            return None;
+        }
+        let original = (media.file_id > 0 && media.size <= FILE_LIMIT).then_some(media.file_id);
+        let thumbnail = media
+            .thumbnail
+            .as_ref()
+            .map(|thumbnail| thumbnail.file_id)
+            .filter(|id| *id > 0);
+        original.or(thumbnail).map(|_| Self {
+            original,
+            thumbnail,
+        })
+    }
+}
+
+enum ImagePlacement {
+    Inline { top: i16, alignment: Alignment },
+    Fullscreen,
+}
+
 struct Preview {
     image: DynamicImage,
-    protocol: Option<(Size, SlicedProtocol)>,
+    protocol: Option<((Size, bool), SlicedProtocol)>,
     drawn: u64,
+    large: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ImageRequest {
+    id: i32,
+    large: bool,
 }
 
 struct Download {
-    id: i32,
+    image: ImageRequest,
     request: u64,
     deadline: Instant,
 }
@@ -58,10 +98,11 @@ pub struct Photos {
     picker: Option<Picker>,
     root: PathBuf,
     visible: Vec<i32>,
+    fullscreen: Option<i32>,
     previews: HashMap<i32, Preview>,
     failed: HashSet<i32>,
     download: Option<Download>,
-    decoding: Option<(i32, JoinHandle<Option<DynamicImage>>)>,
+    decoding: Option<(ImageRequest, JoinHandle<Option<DynamicImage>>)>,
     clock: u64,
 }
 
@@ -71,6 +112,7 @@ impl Photos {
             picker: kitty_picker(),
             root,
             visible: Vec::new(),
+            fullscreen: None,
             previews: HashMap::new(),
             failed: HashSet::new(),
             download: None,
@@ -81,24 +123,13 @@ impl Photos {
 
     pub fn file_id(&self, message: &Message) -> Option<i32> {
         self.picker.as_ref()?;
-        message
-            .media
-            .as_ref()
-            .filter(|media| media.kind == "photo" && !media.view_once)
-            .and_then(|media| {
-                media
-                    .thumbnail
-                    .as_ref()
-                    .map(|thumbnail| thumbnail.file_id)
-                    .filter(|id| *id > 0)
-                    .or_else(|| {
-                        (media.size <= FILE_LIMIT && media.file_id > 0).then_some(media.file_id)
-                    })
-            })
+        let files = PhotoFiles::from_message(message)?;
+        files.thumbnail.or(files.original)
     }
 
     pub fn begin_frame(&mut self) {
         self.visible.clear();
+        self.fullscreen = None;
         self.clock += 1;
     }
 
@@ -117,12 +148,14 @@ impl Photos {
             frame,
             area,
             id,
-            top,
             size,
-            if outgoing {
-                Alignment::Right
-            } else {
-                Alignment::Left
+            ImagePlacement::Inline {
+                top,
+                alignment: if outgoing {
+                    Alignment::Right
+                } else {
+                    Alignment::Left
+                },
             },
         ) {
             return;
@@ -161,7 +194,16 @@ impl Photos {
             return;
         }
         let label = if let Some(id) = id.filter(|_| self.supports_images()) {
-            if self.draw_image(frame, area, id, 0, area.as_size(), Alignment::Center) {
+            if self.draw_image(
+                frame,
+                area,
+                id,
+                area.as_size(),
+                ImagePlacement::Inline {
+                    top: 0,
+                    alignment: Alignment::Center,
+                },
+            ) {
                 return;
             }
             self.label(id)
@@ -170,6 +212,45 @@ impl Photos {
         } else {
             "Image unavailable · o Open in browser"
         };
+        frame.render_widget(
+            Paragraph::new(label).centered(),
+            Rect::new(area.x, area.y + area.height / 2, area.width, 1),
+        );
+    }
+
+    pub fn draw_fullscreen(&mut self, frame: &mut Frame<'_>, area: Rect, files: PhotoFiles) {
+        if area.is_empty() {
+            return;
+        }
+        let id = files
+            .original
+            .filter(|id| !self.failed.contains(id) || self.previews.contains_key(id))
+            .or(files.thumbnail);
+        self.fullscreen = id;
+        if let Some(id) = id
+            && self.draw_image(frame, area, id, area.as_size(), ImagePlacement::Fullscreen)
+        {
+            return;
+        }
+        if let Some(thumbnail) = files
+            .thumbnail
+            .filter(|thumbnail| Some(*thumbnail) != id && self.previews.contains_key(thumbnail))
+            && self.draw_image(
+                frame,
+                area,
+                thumbnail,
+                area.as_size(),
+                ImagePlacement::Fullscreen,
+            )
+        {
+            return;
+        }
+        let label =
+            if id.is_none_or(|id| self.failed.contains(&id) || self.previews.contains_key(&id)) {
+                "Image unavailable"
+            } else {
+                "Loading image…"
+            };
         frame.render_widget(
             Paragraph::new(label).centered(),
             Rect::new(area.x, area.y + area.height / 2, area.width, 1),
@@ -247,9 +328,11 @@ impl Photos {
                 frame,
                 inner,
                 id,
-                top,
                 Size::new(inside as u16, CARD_ROWS - 2),
-                Alignment::Center,
+                ImagePlacement::Inline {
+                    top,
+                    alignment: Alignment::Center,
+                },
             )
         {
             return;
@@ -273,32 +356,48 @@ impl Photos {
         frame: &mut Frame<'_>,
         area: Rect,
         id: i32,
-        top: i16,
         size: Size,
-        alignment: Alignment,
+        placement: ImagePlacement,
     ) -> bool {
         self.visible.push(id);
         let (Some(picker), Some(preview)) = (&self.picker, self.previews.get_mut(&id)) else {
             return false;
         };
         preview.drawn = self.clock;
+        let fullscreen = matches!(placement, ImagePlacement::Fullscreen);
+        let target = (size, fullscreen);
         if preview
             .protocol
             .as_ref()
-            .is_none_or(|(current, _)| *current != size)
+            .is_none_or(|(current, _)| *current != target)
         {
-            preview.protocol = SlicedProtocol::new(picker, preview.image.clone(), Some(size))
-                .ok()
-                .map(|protocol| (size, protocol));
+            let resize = if fullscreen {
+                Resize::Scale(Some(image::imageops::FilterType::Triangle))
+            } else {
+                Resize::default()
+            };
+            preview.protocol =
+                SlicedProtocol::new_with_resize(picker, preview.image.clone(), size, resize)
+                    .ok()
+                    .map(|protocol| (target, protocol));
         }
         if let Some((_, protocol)) = &preview.protocol {
             let padding = area.width.saturating_sub(protocol.size().width);
-            let x = match alignment {
-                Alignment::Left => 0,
-                Alignment::Center => padding / 2,
-                Alignment::Right => padding,
+            let (x, y) = match placement {
+                ImagePlacement::Inline { top, alignment } => {
+                    let x = match alignment {
+                        Alignment::Left => 0,
+                        Alignment::Center => padding / 2,
+                        Alignment::Right => padding,
+                    };
+                    (x, top)
+                }
+                ImagePlacement::Fullscreen => {
+                    let top = area.height.saturating_sub(protocol.size().height) / 2;
+                    (padding / 2, top as i16)
+                }
             };
-            let position = SignedPosition::from((x as i16, top));
+            let position = SignedPosition::from((x as i16, y));
             frame.render_widget(SlicedImage::new(protocol, position), area);
             return true;
         }
@@ -311,11 +410,11 @@ impl Photos {
         } else if self
             .download
             .as_ref()
-            .is_some_and(|download| download.id == id)
+            .is_some_and(|download| download.image.id == id)
             || self
                 .decoding
                 .as_ref()
-                .is_some_and(|(decoding, _)| *decoding == id)
+                .is_some_and(|(decoding, _)| decoding.id == id)
         {
             "Loading preview…"
         } else {
@@ -326,16 +425,30 @@ impl Photos {
     pub async fn request_visible(&mut self, helper: &mut Helper) -> std::io::Result<()> {
         if self.download.is_none()
             && self.decoding.is_none()
-            && let Some(id) = self
+            && let Some(image) = self
                 .wanted()
                 .into_iter()
-                .find(|id| !self.previews.contains_key(id) && !self.failed.contains(id))
+                .map(|id| ImageRequest {
+                    id,
+                    large: self.fullscreen == Some(id),
+                })
+                .find(|image| {
+                    !self.failed.contains(&image.id)
+                        && self
+                            .previews
+                            .get(&image.id)
+                            .is_none_or(|preview| image.large && !preview.large)
+                })
         {
+            let priority = if image.large { "high" } else { "low" };
             let request = helper
-                .request("download", json!({"file_id": id, "priority": "low"}))
+                .request(
+                    "download",
+                    json!({"file_id": image.id, "priority": priority}),
+                )
                 .await?;
             self.download = Some(Download {
-                id,
+                image,
                 request,
                 deadline: Instant::now() + DOWNLOAD_TIMEOUT,
             });
@@ -361,7 +474,7 @@ impl Photos {
         if !self
             .download
             .as_ref()
-            .is_some_and(|download| download.id == file.id)
+            .is_some_and(|download| download.image.id == file.id)
             || (!file.done && file.error.is_none())
         {
             return false;
@@ -369,11 +482,16 @@ impl Photos {
         if file.error.is_none()
             && let Some(path) = file.path
         {
-            self.download = None;
+            let image = self.download.take().expect("matched image download").image;
             let root = self.root.clone();
+            let edge = if image.large {
+                FULLSCREEN_EDGE
+            } else {
+                PREVIEW_EDGE
+            };
             self.decoding = Some((
-                file.id,
-                tokio::task::spawn_blocking(move || decode(&root, &path)),
+                image,
+                tokio::task::spawn_blocking(move || decode(&root, &path, edge)),
             ));
         } else {
             self.fail_download();
@@ -387,19 +505,26 @@ impl Photos {
 
     pub fn fail_download(&mut self) {
         if let Some(download) = self.download.take() {
-            self.mark_failed(download.id);
+            self.mark_failed(download.image.id);
         }
     }
 
     pub async fn decoded(&mut self) {
-        let Some((id, task)) = self.decoding.as_mut() else {
+        let Some((request, task)) = self.decoding.as_mut() else {
             return future::pending().await;
         };
         let image = task.await.ok().flatten();
-        let id = *id;
+        let ImageRequest { id, large } = *request;
         self.decoding = None;
         if let Some(image) = image {
-            if self.previews.len() >= CACHE_SIZE {
+            if large {
+                for preview in self.previews.values_mut().filter(|preview| preview.large) {
+                    preview.image = preview.image.thumbnail(PREVIEW_EDGE, PREVIEW_EDGE);
+                    preview.protocol = None;
+                    preview.large = false;
+                }
+            }
+            if self.previews.len() >= CACHE_SIZE && !self.previews.contains_key(&id) {
                 let wanted = self.wanted();
                 let Some((&oldest, _)) = self
                     .previews
@@ -417,6 +542,7 @@ impl Photos {
                     image,
                     protocol: None,
                     drawn: self.clock,
+                    large,
                 },
             );
         } else {
@@ -534,7 +660,7 @@ fn kitty_picker() -> Option<Picker> {
     })
 }
 
-fn decode(root: &Path, path: &Path) -> Option<DynamicImage> {
+fn decode(root: &Path, path: &Path, edge: u32) -> Option<DynamicImage> {
     let path = local_file(root, path)?;
     let metadata = path.metadata().ok()?;
     if metadata.len() > FILE_LIMIT {
@@ -549,7 +675,12 @@ fn decode(root: &Path, path: &Path) -> Option<DynamicImage> {
     limits.max_image_height = Some(4096);
     limits.max_alloc = Some(48 * 1024 * 1024);
     reader.limits(limits);
-    Some(reader.decode().ok()?.thumbnail(512, 512))
+    let image = reader.decode().ok()?;
+    if image.width().max(image.height()) > edge {
+        Some(image.thumbnail(edge, edge))
+    } else {
+        Some(image)
+    }
 }
 
 #[cfg(test)]
@@ -564,18 +695,20 @@ mod tests {
         let photo = root.join("photo.png");
         DynamicImage::new_rgb8(640, 320).save(&photo).unwrap();
 
-        let preview = decode(&root, &photo).unwrap();
+        let preview = decode(&root, &photo, PREVIEW_EDGE).unwrap();
         assert_eq!((preview.width(), preview.height()), (512, 256));
+        let fullscreen = decode(&root, &photo, FULLSCREEN_EDGE).unwrap();
+        assert_eq!((fullscreen.width(), fullscreen.height()), (640, 320));
 
         let external = directory.path().join("external.png");
         std::fs::copy(&photo, &external).unwrap();
-        assert!(decode(&root, &external).is_none());
+        assert!(decode(&root, &external, PREVIEW_EDGE).is_none());
         std::fs::OpenOptions::new()
             .write(true)
             .open(&photo)
             .unwrap()
             .set_len(FILE_LIMIT + 1)
             .unwrap();
-        assert!(decode(&root, &photo).is_none());
+        assert!(decode(&root, &photo, PREVIEW_EDGE).is_none());
     }
 }
