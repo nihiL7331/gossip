@@ -10,7 +10,7 @@ use ratatui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{clipboard::Attachment, photos::Photos};
+use crate::{appearance::Chrome, clipboard::Attachment, photos::Photos};
 
 const SEND_LIMIT: usize = 64 * 1024;
 const MAX_IMAGES: usize = 16;
@@ -104,7 +104,14 @@ impl Composer {
         self.error = Some(error);
     }
 
-    pub fn draw(&self, frame: &mut Frame<'_>, area: Rect, editing: bool, photos: &mut Photos) {
+    pub fn draw(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        editing: bool,
+        photos: &mut Photos,
+        chrome: Chrome,
+    ) {
         let title = if self.sending.is_some() {
             " Sending… ".into()
         } else if !self.attachments.is_empty() {
@@ -114,7 +121,14 @@ impl Composer {
         } else {
             " Message ".into()
         };
-        let block = Block::bordered().title(title);
+        let block = Block::bordered()
+            .style(chrome.panel())
+            .border_style(if editing {
+                chrome.accent
+            } else {
+                chrome.border
+            })
+            .title(title);
         let mut inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.is_empty() {

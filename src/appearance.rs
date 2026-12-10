@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, env, fs, io, io::Write, path::PathBuf};
 
-use ratatui::style::Color;
+use ratatui::style::{Color, Style};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -16,10 +16,19 @@ pub enum Theme {
     Dusk,
     Ocean,
     Forest,
+    Mocha,
+    Gruvbox,
 }
 
 impl Theme {
-    pub const CHOICES: [Self; 4] = [Self::Custom, Self::Dusk, Self::Ocean, Self::Forest];
+    pub const CHOICES: [Self; 6] = [
+        Self::Custom,
+        Self::Dusk,
+        Self::Ocean,
+        Self::Forest,
+        Self::Mocha,
+        Self::Gruvbox,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -27,6 +36,8 @@ impl Theme {
             Self::Dusk => "Dusk",
             Self::Ocean => "Ocean",
             Self::Forest => "Forest",
+            Self::Mocha => "Catppuccin Mocha",
+            Self::Gruvbox => "Gruvbox Dark",
         }
     }
 }
@@ -36,6 +47,26 @@ pub struct Palette {
     pub outgoing: Color,
     pub incoming: Color,
     pub outline: Color,
+}
+
+#[derive(Clone, Copy)]
+pub struct Chrome {
+    pub canvas: Color,
+    pub panel: Color,
+    pub selected: Color,
+    pub text: Color,
+    pub muted: Color,
+    pub border: Color,
+    pub accent: Color,
+}
+
+impl Chrome {
+    pub fn panel(self) -> Style {
+        Style::new().fg(self.text).bg(self.panel)
+    }
+    pub fn selection(self) -> Style {
+        Style::new().fg(self.text).bg(self.selected)
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -102,11 +133,46 @@ impl Appearance {
         Ok(())
     }
 
+    fn active_theme(&self, chat: Option<i64>) -> Theme {
+        chat.and_then(|id| self.conversation_themes.get(&id).copied())
+            .unwrap_or(self.theme)
+    }
+
+    pub fn chrome(&self, chat: Option<i64>) -> Chrome {
+        let colors = match self.active_theme(chat) {
+            Theme::Custom => [
+                0x161b22, 0x202832, 0x354956, 0xd8e3ed, 0xa2b4c5, 0x566879, 0x7ddfc8,
+            ],
+            Theme::Dusk => [
+                0x211c2c, 0x2d233b, 0x49365d, 0xf0dfec, 0xc3abc8, 0x7b6487, 0xe9a9dc,
+            ],
+            Theme::Ocean => [
+                0x12202e, 0x182c40, 0x294965, 0xd8ebfc, 0xa2c2d9, 0x547e9c, 0x77d6ff,
+            ],
+            Theme::Forest => [
+                0x1b241e, 0x243228, 0x3c5143, 0xe1ecdb, 0xb3c6ae, 0x638269, 0xb3df8a,
+            ],
+            Theme::Mocha => [
+                0x1e1e2e, 0x181825, 0x313244, 0xcdd6f4, 0xa6adc8, 0x6c7086, 0xcba6f7,
+            ],
+            Theme::Gruvbox => [
+                0x282828, 0x32302f, 0x504945, 0xebdbb2, 0xbdae93, 0x928374, 0xfabd2f,
+            ],
+        };
+        let [canvas, panel, selected, text, muted, border, accent] = colors.map(rgb_color);
+        Chrome {
+            canvas,
+            panel,
+            selected,
+            text,
+            muted,
+            border,
+            accent,
+        }
+    }
+
     pub fn palette(&self, chat: Option<i64>) -> Palette {
-        let theme = chat
-            .and_then(|id| self.conversation_themes.get(&id).copied())
-            .unwrap_or(self.theme);
-        let (outgoing, incoming, outline) = match theme {
+        let (outgoing, incoming, outline) = match self.active_theme(chat) {
             Theme::Custom => {
                 return Palette {
                     outgoing: self.outgoing_bubble,
@@ -117,6 +183,8 @@ impl Appearance {
             Theme::Dusk => (0x674978, 0x393246, 0xe9a9dc),
             Theme::Ocean => (0x285a86, 0x243b52, 0x77d6ff),
             Theme::Forest => (0x365a3e, 0x333e35, 0xb3df8a),
+            Theme::Mocha => (0x585b70, 0x313244, 0xcba6f7),
+            Theme::Gruvbox => (0x665c54, 0x3c3836, 0xfabd2f),
         };
         Palette {
             outgoing: rgb_color(outgoing),

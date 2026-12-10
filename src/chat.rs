@@ -32,7 +32,9 @@ use tokio::time::Instant;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    appearance::{Appearance, DEFAULT_REACTIONS, bubble_foreground, rgb_color, valid_reaction},
+    appearance::{
+        Appearance, Chrome, DEFAULT_REACTIONS, bubble_foreground, rgb_color, valid_reaction,
+    },
     clipboard::{Clipboard, Paste},
     composer::{Composer, ReplyTarget, Send},
     helper::{
@@ -1430,11 +1432,16 @@ impl Chat {
     ) {
         photos.begin_frame();
         shared_media.begin_frame();
+        let theme_room = self.theme_room();
+        let chrome = self.appearance.chrome(theme_room);
+        frame.render_widget(
+            Block::default().style(Style::new().fg(chrome.text).bg(chrome.canvas)),
+            frame.area(),
+        );
         if shared_media.viewer_open() {
             shared_media.draw_viewer(frame, photos, self.terminal_video());
             return;
         }
-        let theme_room = self.theme_room();
         let room_title = self
             .rooms
             .iter()
@@ -1467,12 +1474,21 @@ impl Chat {
                     room.unread,
                     usize::from(rooms.width.saturating_sub(4)),
                     avatars,
+                    chrome.accent,
                 )
             }))
-            .block(Block::bordered().title(Line::styled(" Chats ", Modifier::BOLD)))
+            .block(
+                Block::bordered()
+                    .style(chrome.panel())
+                    .border_style(chrome.border)
+                    .title(Line::styled(
+                        " Chats ",
+                        Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
+                    )),
+            )
             .highlight_symbol("› ")
             .highlight_spacing(HighlightSpacing::Always)
-            .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+            .highlight_style(chrome.selection().add_modifier(Modifier::BOLD));
             frame.render_stateful_widget(list, rooms, &mut self.selected);
             if avatars {
                 let visible_rows = usize::from(rooms.height.saturating_sub(2));
@@ -1517,7 +1533,13 @@ impl Chat {
             || Line::from(" Messages "),
             |room| Line::styled(room.title.as_str(), Modifier::BOLD),
         );
-        let block = Block::bordered().title(title);
+        let block = Block::bordered()
+            .border_style(if self.editing {
+                chrome.accent
+            } else {
+                chrome.border
+            })
+            .title(title);
         let inner = block.inner(timeline);
         frame.render_widget(block, timeline);
         let loading = self.history.queued.or(self.pending_page());
@@ -1614,9 +1636,9 @@ impl Chat {
                             reaction_row += 1;
                         }
                         let marker = if sent == Some(message.id) {
-                            Some(Line::styled("Sent", Modifier::DIM).right_aligned())
+                            Some(Line::styled("Sent", chrome.muted).right_aligned())
                         } else if read == Some(message.id) {
-                            Some(Line::styled("Read", Color::Cyan).right_aligned())
+                            Some(Line::styled("Read", chrome.accent).right_aligned())
                         } else {
                             None
                         };
@@ -1765,20 +1787,25 @@ impl Chat {
         if composer_height > 0 {
             if let Some(pin) = &restore.pin {
                 frame.render_widget(
-                    Paragraph::new("•".repeat(pin.len()))
-                        .block(Block::bordered().title(" Messenger backup PIN ")),
+                    Paragraph::new("•".repeat(pin.len())).block(
+                        Block::bordered()
+                            .style(chrome.panel())
+                            .border_style(chrome.border)
+                            .title(" Messenger backup PIN "),
+                    ),
                     input,
                 );
             } else if let Some(focus) = &self.message_focus
                 && let Some(action) = focus.action
             {
-                self.draw_message_actions(frame, input, focus.id, action);
+                self.draw_message_actions(frame, input, focus.id, action, chrome);
             } else {
                 composer.unwrap_or(&Composer::default()).draw(
                     frame,
                     input,
                     self.editing && focused.is_none(),
                     photos,
+                    chrome,
                 );
             }
         }
@@ -1846,7 +1873,10 @@ impl Chat {
         } else {
             BROWSE_CONTROLS
         };
-        frame.render_widget(Paragraph::new(footer_text), footer);
+        frame.render_widget(
+            Paragraph::new(footer_text).style(chrome.panel().fg(chrome.muted)),
+            footer,
+        );
     }
 
     fn draw_message_actions(
@@ -1855,16 +1885,23 @@ impl Chat {
         area: Rect,
         id: i64,
         action: MessageAction,
+        chrome: Chrome,
     ) {
         let title = match action {
             MessageAction::PickReaction(_) => " React ",
             MessageAction::CustomReaction => " Custom reaction ",
             _ => " Message actions ",
         };
-        let block = Block::bordered().title(title);
+        let block = Block::bordered()
+            .style(chrome.panel())
+            .border_style(chrome.accent)
+            .title(title);
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let highlight = Style::new().add_modifier(Modifier::REVERSED);
+        let highlight = chrome
+            .selection()
+            .fg(chrome.accent)
+            .add_modifier(Modifier::BOLD);
         if action == MessageAction::CustomReaction {
             frame.render_widget(Paragraph::new(self.reaction_input.as_str()), inner);
             return;
@@ -1953,7 +1990,7 @@ impl Chat {
     }
 }
 
-fn sidebar_line(name: &str, unread: u64, width: usize, avatar: bool) -> Line<'_> {
+fn sidebar_line(name: &str, unread: u64, width: usize, avatar: bool, accent: Color) -> Line<'_> {
     let prefix = if avatar { "   " } else { "" };
     let count = if unread == 0 {
         String::new()
@@ -1983,7 +2020,7 @@ fn sidebar_line(name: &str, unread: u64, width: usize, avatar: bool) -> Line<'_>
         Span::raw(" ".repeat(available - used)),
         Span::styled(
             count.to_owned(),
-            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            Style::new().fg(accent).add_modifier(Modifier::BOLD),
         ),
     ])
 }
@@ -2242,7 +2279,14 @@ mod tests {
     fn sidebar_reserves_the_right_edge_for_unread_counts() {
         let area = Rect::new(0, 0, 12, 1);
         let mut buffer = Buffer::empty(area);
-        Paragraph::new(sidebar_line("かな 👋 longer name", 27, 12, true)).render(area, &mut buffer);
+        Paragraph::new(sidebar_line(
+            "かな 👋 longer name",
+            27,
+            12,
+            true,
+            Color::Cyan,
+        ))
+        .render(area, &mut buffer);
         assert_eq!(buffer[(3, 0)].symbol(), "か");
         assert_eq!(buffer[(10, 0)].symbol(), "2");
         assert_eq!(buffer[(11, 0)].symbol(), "7");

@@ -166,13 +166,9 @@ impl Settings {
                         let Some(id) = room else {
                             return false;
                         };
-                        let choices = [
-                            None,
-                            Some(Theme::Custom),
-                            Some(Theme::Dusk),
-                            Some(Theme::Ocean),
-                            Some(Theme::Forest),
-                        ];
+                        let choices: Vec<_> = std::iter::once(None)
+                            .chain(Theme::CHOICES.map(Some))
+                            .collect();
                         if let Some(theme) = cycle(
                             &choices,
                             appearance.conversation_themes.get(&id).copied(),
@@ -226,6 +222,7 @@ impl Settings {
         ])
         .areas(frame.area());
         let index = self.selected.selected().unwrap_or_default();
+        let chrome = appearance.chrome(room);
         let rows = Field::all(appearance).enumerate().map(|(row, field)| {
             let value = self.input.as_ref().filter(|_| row == index).map_or_else(
                 || field.value(appearance, room),
@@ -239,12 +236,17 @@ impl Settings {
         });
         frame.render_stateful_widget(
             List::new(rows)
-                .block(Block::bordered().title(room_title.map_or_else(
-                    || " Appearance & reactions ".into(),
-                    |title| format!(" Appearance & reactions · {title} "),
-                )))
+                .block(
+                    Block::bordered()
+                        .style(chrome.panel())
+                        .border_style(chrome.border)
+                        .title(room_title.map_or_else(
+                            || " Appearance & reactions ".into(),
+                            |title| format!(" Appearance & reactions · {title} "),
+                        )),
+                )
                 .highlight_symbol("› ")
-                .highlight_style(Style::new().add_modifier(Modifier::REVERSED)),
+                .highlight_style(chrome.selection()),
             list,
             &mut self.selected,
         );
@@ -267,7 +269,12 @@ impl Settings {
             Span::styled("┌ Media ┐", Style::new().fg(palette.outline)),
         ]);
         frame.render_widget(
-            Paragraph::new(sample).block(Block::bordered().title(" Theme preview ")),
+            Paragraph::new(sample).block(
+                Block::bordered()
+                    .style(chrome.panel())
+                    .border_style(chrome.border)
+                    .title(" Theme preview "),
+            ),
             preview,
         );
         let hint = if !self.status.is_empty() {
@@ -279,17 +286,18 @@ impl Settings {
             }
         } else {
             match Field::all(appearance).nth(index) {
-                Some(Field::DefaultTheme) => {
-                    "←/→ Custom · Dusk · Ocean · Forest   ↑/↓ Select   Esc Close"
-                }
+                Some(Field::DefaultTheme) => "←/→ Cycle preset   ↑/↓ Select   Esc Close",
                 Some(Field::ConversationTheme) => {
-                    "←/→ Inherit · Custom · Dusk · Ocean · Forest   ↑/↓ Select   Esc Close"
+                    "←/→ Cycle preset or Inherit   ↑/↓ Select   Esc Close"
                 }
                 Some(Field::MessengerColors) => "Enter Toggle   ↑/↓ Select   Esc Close",
                 _ => "Enter Edit   ↑/↓ Select   Esc Close",
             }
         };
-        frame.render_widget(Paragraph::new(hint), footer);
+        frame.render_widget(
+            Paragraph::new(hint).style(chrome.panel().fg(chrome.muted)),
+            footer,
+        );
     }
 }
 
