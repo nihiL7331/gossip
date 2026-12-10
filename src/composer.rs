@@ -8,6 +8,8 @@ use ratatui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::clipboard::Attachment;
+
 const SEND_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,6 +30,7 @@ pub struct Composer {
     pub sending: Option<Send>,
     pub error: Option<String>,
     pub reply_to: Option<ReplyTarget>,
+    pub attachment: Option<Attachment>,
 }
 
 impl Composer {
@@ -39,6 +42,11 @@ impl Composer {
             KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.reply_to = None;
                 self.error = None;
+            }
+            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if self.attachment.take().is_some() {
+                    self.error = None;
+                }
             }
             KeyCode::Left => self.cursor = self.previous(),
             KeyCode::Right => self.cursor = self.next(),
@@ -87,6 +95,8 @@ impl Composer {
     pub fn draw(&self, frame: &mut Frame<'_>, area: Rect, editing: bool) {
         let title = if self.sending.is_some() {
             " Sending… "
+        } else if self.attachment.is_some() {
+            " Image attached "
         } else if self.reply_to.is_some() {
             " Reply "
         } else {
@@ -110,7 +120,7 @@ impl Composer {
             inner.height -= 1;
         }
 
-        if self.text.is_empty() && !editing {
+        if self.text.is_empty() && self.attachment.is_none() && !editing {
             frame.render_widget(Paragraph::new("Press Enter to write"), inner);
             return;
         }

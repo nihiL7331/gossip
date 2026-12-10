@@ -30,6 +30,7 @@ use serde_json::json;
 use tokio::time::Instant;
 
 use crate::{
+    clipboard::{Clipboard, Paste},
     composer::{Composer, ReplyTarget, Send},
     helper::{
         self, AccountState, Conversation, ConversationKind, Helper, Message, MessageReply,
@@ -47,8 +48,21 @@ const INCOMING_BACKGROUND: Color = Color::Rgb(49, 56, 69);
 const REACTION_EMOJI: [&str; 8] = ["👍", "❤️", "😂", "😮", "😢", "😡", "😍", "🔥"];
 
 #[derive(Deserialize)]
-struct SendReceipt {
-    message_id: i64,
+#[serde(untagged)]
+enum SendReceipt {
+    Text { message_id: i64 },
+    File { message_ids: [i64; 1] },
+}
+
+impl SendReceipt {
+    fn message_id(self) -> i64 {
+        match self {
+            Self::Text { message_id }
+            | Self::File {
+                message_ids: [message_id],
+            } => message_id,
+        }
+    }
 }
 
 struct HistoryRequest {
@@ -183,6 +197,7 @@ async fn run(
     mut shared_media: SharedMedia,
 ) -> Result<(), Box<dyn Error>> {
     let mut keys = EventStream::new();
+    let mut clipboard = Clipboard::default();
     let mut chat = Chat {
         status: "Connecting…".into(),
         kitty_graphics: photos.supports_images(),
@@ -202,12 +217,27 @@ async fn run(
             .await?;
         login_requests.push(id);
     }
-    terminal.draw(|frame| chat.draw(frame, &mut photos, &mut shared_media))?;
+    terminal.draw(|frame| chat.draw(frame, &mut photos, &mut shared_media, &clipboard))?;
 
     loop {
         let photo_deadline = photos.deadline();
         let media_deadline = shared_media.deadline();
         tokio::select! {
+            (room, pasted) = clipboard.finished() => {
+                if chat.timeline == Some(room) && chat.editing && chat.message_focus.is_none()
+                    && let Some(composer) = chat.composers.get_mut(&room)
+                    && composer.sending.is_none()
+                {
+                    match pasted {
+                        Ok(Paste::Image(attachment)) => {
+                            composer.attachment = Some(attachment);
+                            composer.error = None;
+                        }
+                        Ok(Paste::Text(text)) => composer.paste(&text),
+                        Err(error) => composer.error = Some(error),
+                    }
+                }
+            },
             () = photos.decoded() => {},
             () = shared_media.finished() => {},
             () = wait_for_deadline(photo_deadline) => photos.fail_download(),
@@ -230,19 +260,30 @@ async fn run(
                     {
                         chat.jump_to_latest();
                     } else if let Some(room) = chat.timeline.filter(|_| chat.editing) {
+                        let network = chat.current_room().map(|room| room.network);
                         let composer = chat.composers.entry(room).or_default();
+                        let pressed = key.kind == KeyEventKind::Press;
                         match key.code {
-                            KeyCode::Esc => chat.editing = false,
-                            KeyCode::Up if composer.sending.is_none() => chat.focus_visible_message(),
-                            KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                                if let Some(text) = composer.message() {
-                                    let id = helper.request("send_text", json!({
-                                        "chat_id": room, "text": text,
-                                        "reply_to": composer.reply_to.as_ref().map(|reply| reply.message_id),
-                                    })).await?;
-                                    composer.sending = Some(Send::Request(id));
-                                    composer.error = None;
+                            KeyCode::Esc => {
+                                clipboard.cancel();
+                                chat.editing = false;
+                            }
+                            KeyCode::Up if composer.sending.is_none() => {
+                                clipboard.cancel();
+                                chat.focus_visible_message();
+                            }
+                            KeyCode::Char('v') if pressed && key.modifiers.contains(KeyModifiers::CONTROL)
+                                && composer.sending.is_none() => {
+                                if let Some(network) = network {
+                                    clipboard.start(room, network);
                                 }
+                            }
+                            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                clipboard.cancel();
+                                composer.edit(key);
+                            }
+                            KeyCode::Enter if pressed && !clipboard.reading(room) => {
+                                chat.send_draft(room, helper).await?;
                             }
                             _ => composer.edit(key),
                         }
@@ -305,6 +346,11 @@ async fn run(
                         _ => {}
                     }
                 }
+                helper::Frame::Event(helper::Event::MessageSent { chat_id, old_id, message }) => {
+                    if chat.finish_sent(chat_id, old_id, message) {
+                        chat.send_draft(chat_id, helper).await?;
+                    }
+                }
                 helper::Frame::Event(event) => {
                     if !chat.update(event) {
                         continue;
@@ -360,6 +406,7 @@ async fn run(
 
         let selected = chat.selected_room();
         if selected != chat.timeline {
+            clipboard.cancel();
             shared_media.close(helper).await?;
             chat.set_timeline(selected);
         }
@@ -371,7 +418,7 @@ async fn run(
             chat.history.start_request();
             chat.history_request = Some(HistoryRequest { id, room, page });
         }
-        terminal.draw(|frame| chat.draw(frame, &mut photos, &mut shared_media))?;
+        terminal.draw(|frame| chat.draw(frame, &mut photos, &mut shared_media, &clipboard))?;
         photos.request_visible(helper).await?;
         shared_media.request_visible(helper).await?;
     }
@@ -830,24 +877,6 @@ impl Chat {
             {
                 return self.history.insert_live(message);
             }
-            helper::Event::MessageSent {
-                chat_id,
-                old_id,
-                message,
-            } => {
-                if self
-                    .composers
-                    .get(&chat_id)
-                    .and_then(|composer| composer.sending)
-                    == Some(Send::Message(old_id))
-                {
-                    self.composers.remove(&chat_id);
-                }
-                if Some(chat_id) != self.timeline {
-                    return false;
-                }
-                return self.history.insert_live(message);
-            }
             helper::Event::MessageFailed {
                 chat_id,
                 old_id,
@@ -915,6 +944,67 @@ impl Chat {
         }
     }
 
+    async fn send_draft(&mut self, room: i64, helper: &mut Helper) -> io::Result<()> {
+        let Some(conversation) = self.rooms.iter().find(|chat| chat.id == room) else {
+            return Ok(());
+        };
+        let Some(composer) = self
+            .composers
+            .get_mut(&room)
+            .filter(|draft| draft.sending.is_none())
+        else {
+            return Ok(());
+        };
+        let reply_to = composer.reply_to.as_ref().map(|reply| reply.message_id);
+        let id = if let Some(attachment) = &composer.attachment {
+            // Instagram sends captions as a separate message. Wait for the
+            // image before sending the draft so retrying the text can't resend it.
+            let caption = composer
+                .message()
+                .filter(|_| conversation.network != Network::Instagram);
+            helper.request("send_files", json!({
+                "chat_id": room, "files": [&attachment.upload], "caption": caption, "reply_to": reply_to,
+            })).await?
+        } else if let Some(text) = composer.message() {
+            helper
+                .request(
+                    "send_text",
+                    json!({
+                        "chat_id": room, "text": text, "reply_to": reply_to,
+                    }),
+                )
+                .await?
+        } else {
+            return Ok(());
+        };
+        composer.sending = Some(Send::Request(id));
+        composer.error = None;
+        Ok(())
+    }
+
+    fn finish_sent(&mut self, chat_id: i64, old_id: i64, message: Message) -> bool {
+        let mut send_caption = false;
+        if let Some(composer) = self.composers.get_mut(&chat_id)
+            && composer.sending == Some(Send::Message(old_id))
+        {
+            composer.sending = None;
+            composer.reply_to = None;
+            send_caption = composer.attachment.take().is_some()
+                && composer.message().is_some()
+                && self
+                    .rooms
+                    .iter()
+                    .any(|room| room.id == chat_id && room.network == Network::Instagram);
+            if !send_caption {
+                self.composers.remove(&chat_id);
+            }
+        }
+        if Some(chat_id) == self.timeline {
+            self.history.insert_live(message);
+        }
+        send_caption
+    }
+
     fn send_reply(&mut self, reply: helper::Reply) -> bool {
         let Some(composer) = self
             .composers
@@ -929,7 +1019,7 @@ impl Chat {
             .result
             .and_then(|result| serde_json::from_value::<SendReceipt>(result).ok())
         {
-            composer.sending = Some(Send::Message(receipt.message_id));
+            composer.sending = Some(Send::Message(receipt.message_id()));
         } else {
             composer.fail("The helper did not confirm the send request".into());
         }
@@ -1041,7 +1131,13 @@ impl Chat {
         }
     }
 
-    fn draw(&mut self, frame: &mut Frame<'_>, photos: &mut Photos, shared_media: &mut SharedMedia) {
+    fn draw(
+        &mut self,
+        frame: &mut Frame<'_>,
+        photos: &mut Photos,
+        shared_media: &mut SharedMedia,
+        clipboard: &Clipboard,
+    ) {
         photos.begin_frame();
         shared_media.begin_frame();
         if shared_media.viewer_open() {
@@ -1333,6 +1429,8 @@ impl Chat {
                     .or(shared_media.status())
                     .unwrap_or("↑/↓ Select message   Enter Actions   Esc Write"),
             }
+        } else if self.timeline.is_some_and(|room| clipboard.reading(room)) {
+            "Reading clipboard…   Esc Chats"
         } else if let Some(status) = send_error.or(shared_media.status()) {
             status
         } else if !self.status.is_empty() {
@@ -1343,10 +1441,12 @@ impl Chat {
             page.loading_text()
         } else if self.history.at_start && !self.editing {
             "Start of available history   PgDn Newer   End Latest   n/N Unread"
+        } else if self.editing && composer.is_some_and(|draft| draft.attachment.is_some()) {
+            "↑ Messages   Enter Send   Ctrl+X Remove image   Ctrl+V Paste   Esc Chats"
         } else if self.editing && has_reply {
-            "↑ Messages   Enter Send   Ctrl+R Clear reply   PgUp/PgDn Scroll   Esc Chats"
+            "↑ Messages   Enter Send   Ctrl+V Paste   Ctrl+R Clear reply   Esc Chats"
         } else if self.editing {
-            "↑ Messages   Enter Send   PgUp/PgDn Scroll   Ctrl+End Latest   Esc Chats"
+            "↑ Messages   Enter Send   Ctrl+V Paste   PgUp/PgDn Scroll   Esc Chats"
         } else {
             BROWSE_CONTROLS
         };
@@ -1649,10 +1749,10 @@ mod tests {
         let composer = chat.composers.get_mut(&1).unwrap();
         assert_eq!(composer.message(), Some("Keep this draft"));
         composer.sending = Some(Send::Message(-2));
-        assert!(chat.update(helper::Event::MessageSent {
-            chat_id: 1,
-            old_id: -2,
-            message: Message {
+        assert!(!chat.finish_sent(
+            1,
+            -2,
+            Message {
                 id: 42,
                 chat_id: 1,
                 sender_id: None,
@@ -1668,7 +1768,7 @@ mod tests {
                 unsupported: None,
                 state: MessageState::Sent,
             },
-        }));
+        ));
         assert!(!chat.composers.contains_key(&1));
         assert_eq!(chat.history.messages[&42].text, "Keep this draft");
     }

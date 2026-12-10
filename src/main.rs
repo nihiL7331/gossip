@@ -1,4 +1,5 @@
 mod chat;
+mod clipboard;
 mod composer;
 mod helper;
 mod history;
