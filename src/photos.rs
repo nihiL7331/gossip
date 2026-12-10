@@ -25,10 +25,8 @@ use tokio::{task::JoinHandle, time::Instant};
 
 use crate::helper::{DownloadedFile, Helper, Media, Message, Reply, local_file};
 
-pub const ROWS: u16 = 6;
-pub const MAX_COLUMNS: u16 = 26;
 pub const CARD_ROWS: u16 = 8;
-const CARD_COLUMNS: u16 = 18;
+pub const CARD_COLUMNS: u16 = 18;
 const CACHE_SIZE: usize = 8;
 const FAILED_LIMIT: usize = 96;
 const FILE_LIMIT: u64 = 20 * 1024 * 1024;
@@ -131,44 +129,6 @@ impl Photos {
         self.visible.clear();
         self.fullscreen = None;
         self.clock += 1;
-    }
-
-    pub fn draw(
-        &mut self,
-        frame: &mut Frame<'_>,
-        area: Rect,
-        id: i32,
-        row: u16,
-        skipped: u16,
-        outgoing: bool,
-    ) {
-        let size = Size::new(area.width.min(MAX_COLUMNS), ROWS);
-        let top = row as i16 - skipped as i16;
-        if self.draw_image(
-            frame,
-            area,
-            id,
-            size,
-            ImagePlacement::Inline {
-                top,
-                alignment: if outgoing {
-                    Alignment::Right
-                } else {
-                    Alignment::Left
-                },
-            },
-        ) {
-            return;
-        }
-        let alignment = if outgoing {
-            Alignment::Right
-        } else {
-            Alignment::Left
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(self.label(id)).alignment(alignment)),
-            Rect::new(area.x, area.y + row, area.width, 1),
-        );
     }
 
     pub fn supports_images(&self) -> bool {

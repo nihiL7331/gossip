@@ -1093,7 +1093,7 @@ impl Chat {
                             )
                         }));
                         if let Some(id) = photo {
-                            lines.extend((0..photos::ROWS).map(|offset| {
+                            lines.extend((0..photos::CARD_ROWS).map(|offset| {
                                 (
                                     LinePosition {
                                         message: message.id,
@@ -1108,7 +1108,7 @@ impl Chat {
                             }));
                         }
                         let mut reaction_row =
-                            text_rows + photo.map_or(0, |_| usize::from(photos::ROWS)) + 1;
+                            text_rows + photo.map_or(0, |_| usize::from(photos::CARD_ROWS)) + 1;
                         if MediaPreview::from_message(message).is_some() {
                             lines.extend((0..photos::CARD_ROWS).map(|offset| {
                                 (
@@ -1183,7 +1183,7 @@ impl Chat {
                             outgoing,
                         } => {
                             if row == 0 || offset == 0 {
-                                previews.push((id, row as u16, offset, outgoing));
+                                previews.push((id, row as u16, offset, outgoing, selected));
                             }
                             Line::default()
                         }
@@ -1197,8 +1197,20 @@ impl Chat {
                 })
                 .collect();
             frame.render_widget(Paragraph::new(lines), inner);
-            for (id, row, offset, outgoing) in previews {
-                photos.draw(frame, inner, id, row, offset, outgoing);
+            for (id, row, skipped, outgoing, selected) in previews {
+                photos.draw_card(
+                    frame,
+                    inner,
+                    Some(id),
+                    photos::PreviewCard {
+                        row,
+                        skipped,
+                        outgoing,
+                        selected,
+                        title: "Image",
+                        caption: None,
+                    },
+                );
             }
             for (id, row, skipped, selected) in cards {
                 if let Some(message) = self.history.messages.get(&id)
@@ -1229,7 +1241,7 @@ impl Chat {
                     );
                 }
             }
-            if inner.width > photos::MAX_COLUMNS
+            if inner.width > photos::CARD_COLUMNS
                 && let Some(row) = selected_row
                 && let Some(message) = focused.and_then(|id| self.history.messages.get(&id))
             {
