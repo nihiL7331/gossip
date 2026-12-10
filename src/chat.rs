@@ -1,6 +1,6 @@
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     error::Error,
     fs::OpenOptions,
@@ -289,6 +289,7 @@ async fn run(
         ..Chat::default()
     };
     let mut login_requests = Vec::new();
+    let mut read_requests = HashSet::new();
     let mut accounts = [AccountState::Connecting; 2];
     let mut room_requests = [None; 2];
     for (network, cookies) in login {
@@ -442,9 +443,14 @@ async fn run(
                     }
                 }
                 helper::Frame::Event(helper::Event::MessageSent { chat_id, old_id, message }) => {
+                    // This event acknowledges a send from Gossip. Its final ID sets the read boundary.
+                    let message_id = message.id;
                     if chat.finish_sent(chat_id, old_id, message) {
                         chat.send_draft(chat_id, helper).await?;
                     }
+                    read_requests.insert(helper.request("mark_read", json!({
+                        "chat_id": chat_id, "message_id": message_id,
+                    })).await?);
                 }
                 helper::Frame::Event(event) => {
                     if !chat.update(event) {
@@ -467,6 +473,10 @@ async fn run(
                         chat.finish_history(request, reply);
                     } else if chat.history_restore.request == Some(reply.id) {
                         chat.history_restore.finish(reply.error);
+                    } else if read_requests.remove(&reply.id) {
+                        if let Some(error) = reply.error {
+                            chat.status = format!("Couldn’t mark conversation as read · {}", clean(&error.message, 180, false));
+                        }
                     } else if login || rooms {
                         if let Some(error) = reply.error {
                             chat.status = clean(&error.message, 255, false);
