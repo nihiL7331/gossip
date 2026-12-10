@@ -1285,6 +1285,9 @@ impl Chat {
             }
             helper::Event::Chat { mut chat } if chat.network != Network::Other => {
                 let selected = self.selected_room();
+                if let Some(position) = chat.readers.values().max() {
+                    chat.read_outbox = chat.read_outbox.max(*position);
+                }
                 chat.title = clean(&chat.title, 255, false);
                 chat.nickname = chat.nickname.as_deref().map(|name| clean(name, 255, false));
                 if let Some(room) = self.rooms.iter_mut().find(|room| room.id == chat.id) {
@@ -1325,6 +1328,9 @@ impl Chat {
                     self.usernames.insert(user.id, clean(&username, 255, false));
                 }
                 return self.rooms.iter().any(|room| room.user_id == Some(user.id))
+                    || self
+                        .current_room()
+                        .is_some_and(|room| room.readers.contains_key(&user.id))
                     || self.history.messages.values().any(|message| {
                         message.sender_id == Some(user.id)
                             || message
@@ -1586,6 +1592,24 @@ impl Chat {
         }
     }
 
+    fn named_receipts(&self, room: &Conversation) -> HashMap<i64, Vec<&str>> {
+        let mut receipts: HashMap<i64, Vec<&str>> = HashMap::new();
+        for (&reader, &position) in &room.readers {
+            if let Some(name) = self
+                .users
+                .get(&reader)
+                .filter(|name| !name.trim().is_empty())
+                && let Some(message) = self.history.last_read_outgoing(position)
+            {
+                receipts.entry(message).or_default().push(name);
+            }
+        }
+        for names in receipts.values_mut() {
+            names.sort_unstable();
+        }
+        receipts
+    }
+
     #[cfg(test)]
     fn message_text_lines(
         &self,
@@ -1787,6 +1811,7 @@ impl Chat {
                     let mut previous_side = None;
                     let mut previous_sender = None;
                     let (sent, read) = self.history.delivery_markers(room.read_outbox);
+                    let named_receipts = self.named_receipts(room);
                     for message in self.history.messages.values() {
                         let side = message.service.is_none().then_some(message.outgoing);
                         if let Some(outgoing) = side
@@ -1873,19 +1898,27 @@ impl Chat {
                             ));
                             reaction_row += 1;
                         }
-                        let marker = if sent == Some(message.id) {
-                            Some(Line::styled("Sent", chrome.muted).right_aligned())
+                        let markers = if let Some(names) = named_receipts.get(&message.id) {
+                            wrap_lines(&read_by_label(names), usize::from(inner.width))
+                                .into_iter()
+                                .map(|line| {
+                                    line.patch_style(Style::new().fg(chrome.accent))
+                                        .right_aligned()
+                                })
+                                .collect()
+                        } else if sent == Some(message.id) {
+                            vec![Line::styled("Sent", chrome.muted).right_aligned()]
                         } else if read == Some(message.id) {
-                            Some(Line::styled("Read", chrome.accent).right_aligned())
+                            vec![Line::styled("Read", chrome.accent).right_aligned()]
                         } else {
-                            None
+                            Vec::new()
                         };
                         previous_side = side;
                         lines.extend(
                             reaction_lines(message, usize::from(inner.width))
                                 .into_iter()
                                 .map(TimelineRow::Text)
-                                .chain(marker.map(TimelineRow::Receipt))
+                                .chain(markers.into_iter().map(TimelineRow::Receipt))
                                 .enumerate()
                                 .map(|(index, row)| {
                                     (
@@ -2334,6 +2367,16 @@ fn same_emoji(left: &str, right: &str) -> bool {
         .eq(right.chars().filter(without_presentation))
 }
 
+fn read_by_label(names: &[&str]) -> String {
+    match names.split_last() {
+        Some((last, others)) if !others.is_empty() => {
+            format!("Read by {} and {last}", others.join(", "))
+        }
+        Some((name, _)) => format!("Read by {name}"),
+        None => "Read".into(),
+    }
+}
+
 fn reaction_lines(message: &Message, width: usize) -> Vec<Line<'static>> {
     let alignment = if message.outgoing {
         Alignment::Right
@@ -2693,6 +2736,7 @@ mod tests {
             encrypted: false,
             unread: 0,
             read_outbox: 0,
+            readers: HashMap::new(),
         };
         let mut chat = Chat {
             rooms: vec![room],
@@ -2989,6 +3033,46 @@ mod tests {
             chat.history.delivery_markers(chat.rooms[0].read_outbox),
             (None, Some(11))
         );
+    }
+
+    #[test]
+    fn named_receipts_group_readers_on_the_latest_outgoing_message_they_read() {
+        let mut chat = Chat {
+            timeline: Some(1),
+            users: HashMap::from([
+                (1, "John Doe".into()),
+                (2, "Jan Kowalski".into()),
+                (3, "Marie Curie".into()),
+            ]),
+            ..Chat::default()
+        };
+        let snapshot = |marie| {
+            serde_json::from_value(json!({
+            "event": "chat", "chat": {"id": 1, "network": "messenger", "title": "Group", "kind": "group",
+                "readers": {"1": 12, "2": 13, "3": marie, "4": 12}}
+        })).unwrap()
+        };
+        for (id, outgoing) in [(10, true), (12, true), (13, false), (14, true)] {
+            chat.history.insert_live(
+                serde_json::from_value(json!({
+                    "id": id, "chat_id": 1, "outgoing": outgoing, "text": "Message"
+                }))
+                .unwrap(),
+            );
+        }
+        chat.update(snapshot(10));
+        let markers = chat.named_receipts(chat.current_room().unwrap());
+        assert_eq!(
+            read_by_label(&markers[&12]),
+            "Read by Jan Kowalski and John Doe"
+        );
+        assert_eq!(read_by_label(&markers[&10]), "Read by Marie Curie");
+        assert!(!markers.contains_key(&13));
+
+        chat.update(snapshot(14));
+        let markers = chat.named_receipts(chat.current_room().unwrap());
+        assert_eq!(read_by_label(&markers[&14]), "Read by Marie Curie");
+        assert!(!markers.contains_key(&10));
     }
 
     #[test]

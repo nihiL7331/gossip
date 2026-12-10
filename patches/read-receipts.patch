@@ -1,0 +1,176 @@
+diff --git a/helper/internal/fake/fake.go b/helper/internal/fake/fake.go
+index 8c1b52a..ca235be 100644
+--- a/helper/internal/fake/fake.go
++++ b/helper/internal/fake/fake.go
+@@ -392,6 +392,7 @@ func (f *Fake) echo(live context.Context, chatID, yours int64, said string) {
+ 	}
+ 	c.readOutbox = max(c.readOutbox, yours)
+ 	f.d.Events.Read(c.id, 0, c.readOutbox, nil)
++	f.d.Events.Chat(f.chatObject(c))
+ 	f.d.Events.Typing(c.id, c.with.id, true)
+ 	f.mu.Unlock()
+
+diff --git a/helper/internal/fake/world.go b/helper/internal/fake/world.go
+index be5f426..7161041 100644
+--- a/helper/internal/fake/world.go
++++ b/helper/internal/fake/world.go
+@@ -513,6 +513,9 @@ func (f *Fake) chatObject(c *chat) proto.Chat {
+ 		ReadInbox: c.readInbox, ReadOutbox: c.readOutbox,
+ 	}
+ 	if c.with != nil {
++		if c.readOutbox > 0 {
++			out.Readers = map[int64]int64{c.with.id: c.readOutbox}
++		}
+ 		out.UserID = c.with.id
+ 	}
+ 	if last, ok := c.log.Newest(); ok {
+diff --git a/helper/internal/instagram/chats.go b/helper/internal/instagram/chats.go
+index 0fca5a1..60be466 100644
+--- a/helper/internal/instagram/chats.go
++++ b/helper/internal/instagram/chats.go
+@@ -52,6 +52,7 @@ type chat struct {
+ 	order        int64 // last activity, ms
+ 	readInbox    int64 // how far you've read, ms
+ 	readOutbox   int64 // how far the others read, ms
++	readers      map[int64]int64
+ 	markedUnread bool
+
+ 	msgs map[string]*netMsg
+@@ -277,7 +278,7 @@ func (b *Instagram) keep(c *chat, n *netMsg) *netMsg {
+ // applyReceipt moves a read position: yours (read here or elsewhere) or
+ // someone else's; b.mu is held. It says which moved.
+ func (b *Instagram) applyReceipt(c *chat, who, ms int64) (inbox, outbox bool) {
+-	if ms <= 0 {
++	if ms <= 0 || who <= 0 {
+ 		return false, false
+ 	}
+ 	if who == b.selfFBID {
+@@ -287,11 +288,15 @@ func (b *Instagram) applyReceipt(c *chat, who, ms int64) (inbox, outbox bool) {
+ 		}
+ 		return false, false
+ 	}
+-	if ms > c.readOutbox {
+-		c.readOutbox = ms
+-		return false, true
++	if ms <= c.readers[who] {
++		return false, false
++	}
++	if c.readers == nil {
++		c.readers = make(map[int64]int64)
+ 	}
+-	return false, false
++	c.readers[who] = ms
++	c.readOutbox = max(c.readOutbox, ms)
++	return false, true
+ }
+
+ // unread counts others' messages past your read position; b.mu is held.
+@@ -372,6 +377,12 @@ func (b *Instagram) chatObject(c *chat) proto.Chat {
+ 		}
+ 		ch.Photo = b.avatar(p.photoURL)
+ 	}
++	if len(c.readers) > 0 {
++		ch.Readers = make(map[int64]int64, len(c.readers))
++		for fbid, ms := range c.readers {
++			ch.Readers[b.userID(fbid)] = pos(ms)
++		}
++	}
+ 	if c.last != nil {
+ 		parts := b.parts(c, c.last)
+ 		last := parts[len(parts)-1]
+@@ -390,6 +401,9 @@ func (b *Instagram) tellChat(c *chat) {
+ 	for _, fbid := range c.members {
+ 		b.tellUser(b.people[fbid])
+ 	}
++	for fbid := range c.readers {
++		b.tellUser(b.people[fbid])
++	}
+ 	b.sent[c.id] = true
+ 	b.d.Events.Chat(b.chatObject(c))
+ }
+diff --git a/helper/internal/instagram/deltas.go b/helper/internal/instagram/deltas.go
+index f3d774a..f485e96 100644
+--- a/helper/internal/instagram/deltas.go
++++ b/helper/internal/instagram/deltas.go
+@@ -141,6 +141,9 @@ func (b *Instagram) onDelta(conn *connection, d *slidetypes.Delta) {
+ 		if inbox || outbox {
+ 			b.tellRead(c, inbox, outbox)
+ 		}
++		if outbox {
++			b.changed(c)
++		}
+ 	case *slidetypes.MuteThreadEvent:
+ 		c.muted = e.IsMutedNow
+ 		b.changed(c)
+diff --git a/helper/internal/messenger/chats.go b/helper/internal/messenger/chats.go
+index c905999..e902bab 100644
+--- a/helper/internal/messenger/chats.go
++++ b/helper/internal/messenger/chats.go
+@@ -332,6 +332,9 @@ func (m *Messenger) sendChat(c *chat) {
+ 	for _, fbid := range c.members {
+ 		m.tellUser(m.person(fbid), false)
+ 	}
++	for fbid := range c.theirRead {
++		m.tellUser(m.person(fbid), false)
++	}
+ 	m.d.Events.Chat(m.chatObject(c))
+ }
+
+@@ -364,6 +367,12 @@ func (m *Messenger) chatObject(c *chat) proto.Chat {
+ 	}
+ 	if theirs := c.theirReadUpTo(); theirs > 0 {
+ 		out.ReadOutbox = positionOf(theirs)
++		out.Readers = make(map[int64]int64, len(c.theirRead))
++		for fbid, ms := range c.theirRead {
++			if ms > 0 && fbid > 0 && fbid != m.self {
++				out.Readers[m.person(fbid).id] = positionOf(ms)
++			}
++		}
+ 	}
+ 	if c.kind == proto.DM {
+ 		p := m.person(c.other)
+diff --git a/helper/internal/messenger/tables.go b/helper/internal/messenger/tables.go
+index 801827a..01708af 100644
+--- a/helper/internal/messenger/tables.go
++++ b/helper/internal/messenger/tables.go
+@@ -447,6 +447,9 @@ func (m *Messenger) mapHybrid(fbKey, waKey int64, t table.ThreadType) *chat {
+ 			nc.activity = max(nc.activity, old.activity)
+ 			nc.readUpTo = max(nc.readUpTo, old.readUpTo)
+ 			nc.receipted = max(nc.receipted, old.receipted)
++			for id, ms := range old.theirRead {
++				nc.theirRead[id] = max(nc.theirRead[id], ms)
++			}
+ 			m.removeChat(old)
+ 		}
+ 		m.hybrid[fbKey] = waKey
+@@ -657,7 +660,7 @@ func (m *Messenger) readElsewhere(threadKey, ms int64) {
+ // theyRead moves how far someone else has read the chat; m.mu is held.
+ func (m *Messenger) theyRead(threadKey, who, ms int64) {
+ 	c := m.lookupChat(threadKey)
+-	if c == nil || ms <= c.theirRead[who] {
++	if c == nil || who <= 0 || who == m.self || ms <= c.theirRead[who] {
+ 		return
+ 	}
+ 	before := c.theirReadUpTo()
+@@ -665,6 +668,7 @@ func (m *Messenger) theyRead(threadKey, who, ms int64) {
+ 	if after := c.theirReadUpTo(); after > before {
+ 		m.d.Events.Read(c.id, 0, positionOf(after), nil)
+ 	}
++	m.touch(c)
+ }
+
+ // wake lets history requests waiting on a thread look again; m.mu is held.
+diff --git a/helper/internal/proto/proto.go b/helper/internal/proto/proto.go
+index 66c0ebd..3af3944 100644
+--- a/helper/internal/proto/proto.go
++++ b/helper/internal/proto/proto.go
+@@ -124,6 +124,9 @@ type Chat struct {
+ 	LastMessage         *Message `json:"last_message,omitempty"`
+ 	OutgoingBubbleColor int64    `json:"outgoing_bubble_color,omitempty"`
+ 	Nickname            string   `json:"nickname,omitempty"`
++
++	// Readers maps each other participant’s user ID to their read position.
++	Readers map[int64]int64 `json:"readers,omitempty"`
+ }
+
+ // User is a person, yourself included.

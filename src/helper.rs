@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     env, io,
     path::{Path, PathBuf},
     process::Stdio,
@@ -6,7 +7,7 @@ use std::{
 };
 
 use futures_util::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use tokio::{
     io::AsyncWriteExt,
@@ -73,6 +74,18 @@ pub struct Conversation {
     pub unread: u64,
     #[serde(default)]
     pub read_outbox: i64,
+    #[serde(default, deserialize_with = "reader_positions")]
+    pub readers: HashMap<i64, i64>,
+}
+
+fn reader_positions<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<i64, i64>, D::Error> {
+    // Tagged events buffer JSON object keys as strings before deserializing a chat.
+    Ok(HashMap::<String, i64>::deserialize(deserializer)?
+        .into_iter()
+        .filter_map(|(id, position)| id.parse().ok().map(|id| (id, position)))
+        .collect())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]

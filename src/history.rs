@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    ops::Bound::{Excluded, Included, Unbounded},
+    ops::{
+        Bound::{Excluded, Included, Unbounded},
+        RangeBounds,
+    },
 };
 
 use serde::Deserialize;
@@ -89,32 +92,36 @@ impl Default for History {
 
 impl History {
     pub fn delivery_markers(&self, read_outbox: i64) -> (Option<i64>, Option<i64>) {
-        let last_outgoing = |range| {
-            self.messages.range(range).rev().find_map(|(&id, message)| {
-                (id > 0
-                    && message.outgoing
-                    && message.state == MessageState::Sent
-                    && message.service.is_none())
-                .then_some(id)
-            })
-        };
         let sent = if self.has_newer {
             None
         } else {
-            last_outgoing((Excluded(read_outbox), Unbounded))
+            self.last_outgoing((Excluded(read_outbox), Unbounded))
         };
+        (sent, self.last_read_outgoing(read_outbox))
+    }
+
+    pub fn last_read_outgoing(&self, position: i64) -> Option<i64> {
         // A receipt past the loaded window may belong to a newer outgoing message.
-        let read = if !self.has_newer
+        if !self.has_newer
             || self
                 .messages
                 .last_key_value()
-                .is_some_and(|(&id, _)| id >= read_outbox)
+                .is_some_and(|(&id, _)| id >= position)
         {
-            last_outgoing((Unbounded, Included(read_outbox)))
+            self.last_outgoing((Unbounded, Included(position)))
         } else {
             None
-        };
-        (sent, read)
+        }
+    }
+
+    fn last_outgoing(&self, range: impl RangeBounds<i64>) -> Option<i64> {
+        self.messages.range(range).rev().find_map(|(&id, message)| {
+            (id > 0
+                && message.outgoing
+                && message.state == MessageState::Sent
+                && message.service.is_none())
+            .then_some(id)
+        })
     }
 
     pub fn scroll(&mut self, older: bool, loading: bool) {

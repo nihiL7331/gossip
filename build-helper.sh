@@ -18,6 +18,7 @@ git -C "$build_dir/source" apply "$repo_dir/patches/messenger-bubble-colors.patc
 git -C "$build_dir/source" apply "$repo_dir/patches/messenger-stickers.patch"
 git -C "$build_dir/source" apply "$repo_dir/patches/messenger-nicknames.patch"
 git -C "$build_dir/source" apply "$repo_dir/patches/instagram-nicknames.patch"
+git -C "$build_dir/source" apply "$repo_dir/patches/read-receipts.patch"
 
 # Meta removed the encrypted device identity lookup used by Tuimeta's original pin.
 # Apply the upstream fix to that pin so the rest of the helper keeps its existing APIs.
