@@ -268,6 +268,7 @@ mod tests {
                     entities: Vec::new(),
                     link_preview: None,
                     media: None,
+                    reply_to: None,
                     service: None,
                     unsupported: None,
                     state: MessageState::Sent,

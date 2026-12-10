@@ -71,12 +71,21 @@ pub struct Message {
     pub text: String,
     #[serde(default)]
     pub entities: Vec<LinkEntity>,
-    pub link_preview: Option<LinkPreview>,
+    pub link_preview: Option<Box<LinkPreview>>,
     pub media: Option<Media>,
+    pub reply_to: Option<Box<MessageReply>>,
     pub service: Option<String>,
     pub unsupported: Option<String>,
     #[serde(default)]
     pub state: MessageState,
+}
+
+#[derive(Deserialize)]
+pub struct MessageReply {
+    pub message_id: Option<i64>,
+    pub sender_id: Option<i64>,
+    #[serde(default)]
+    pub text: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Deserialize)]

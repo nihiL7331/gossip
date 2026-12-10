@@ -10,7 +10,7 @@ use crossterm::{
 use futures_util::StreamExt;
 use ratatui::{
     DefaultTerminal, Frame,
-    layout::{Alignment, Constraint, Layout},
+    layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, List, ListState, Paragraph},
@@ -20,10 +20,10 @@ use serde_json::json;
 use tokio::time::Instant;
 
 use crate::{
-    composer::{Composer, Send},
+    composer::{Composer, ReplyTarget, Send},
     helper::{
-        self, AccountState, Conversation, ConversationKind, Helper, Message, MessageState, Network,
-        clean,
+        self, AccountState, Conversation, ConversationKind, Helper, Message, MessageReply,
+        MessageState, Network, clean,
     },
     history::{History, LinePosition, Page},
     photos::{self, Photos},
@@ -31,7 +31,7 @@ use crate::{
 };
 
 const BROWSE_CONTROLS: &str =
-    "↑/↓ Chats   Enter Write   PgUp/PgDn Scroll   v Reels   End Latest   q Quit";
+    "↑/↓ Chats   Enter Write   r Reply   PgUp/PgDn Scroll   v Reels   End Latest   q Quit";
 const OUTGOING_BACKGROUND: Color = Color::Rgb(26, 91, 83);
 const INCOMING_BACKGROUND: Color = Color::Rgb(49, 56, 69);
 
@@ -55,6 +55,11 @@ enum TimelineRow {
     },
 }
 
+struct ReplyPicker {
+    messages: Vec<i64>,
+    selected: ListState,
+}
+
 #[derive(Default)]
 struct Chat {
     rooms: Vec<Conversation>,
@@ -65,6 +70,7 @@ struct Chat {
     history_request: Option<HistoryRequest>,
     status: String,
     composers: HashMap<i64, Composer>,
+    reply_picker: Option<ReplyPicker>,
     editing: bool,
 }
 
@@ -186,6 +192,13 @@ async fn run(
                         if key.kind == KeyEventKind::Press || key.code != KeyCode::Enter {
                             reels.key(key.code, helper).await?;
                         }
+                    } else if chat.reply_picker.is_some() {
+                        if key.code == KeyCode::Char('q') {
+                            return Ok(());
+                        }
+                        if key.kind == KeyEventKind::Press || key.code != KeyCode::Enter {
+                            chat.reply_key(key.code);
+                        }
                     } else if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
                         chat.history.scroll(key.code == KeyCode::PageUp, chat.history_request.is_some());
                     } else if key.code == KeyCode::End
@@ -200,6 +213,7 @@ async fn run(
                                 if let Some(text) = composer.message() {
                                     let id = helper.request("send_text", json!({
                                         "chat_id": room, "text": text,
+                                        "reply_to": composer.reply_to.as_ref().map(|reply| reply.message_id),
                                     })).await?;
                                     composer.sending = Some(Send::Request(id));
                                     composer.error = None;
@@ -212,6 +226,9 @@ async fn run(
                             KeyCode::Char('q') => return Ok(()),
                             KeyCode::Char('v') if key.kind == KeyEventKind::Press && chat.timeline.is_some() => {
                                 reels.open(chat.history.messages.values().rev());
+                            }
+                            KeyCode::Char('r') if key.kind == KeyEventKind::Press && chat.timeline.is_some() => {
+                                chat.open_reply_picker();
                             }
                             KeyCode::Up | KeyCode::Char('k') => chat.select_room(-1),
                             KeyCode::Down | KeyCode::Char('j') => chat.select_room(1),
@@ -344,7 +361,77 @@ impl Chat {
     fn set_timeline(&mut self, room: Option<i64>) {
         self.timeline = room;
         self.editing = false;
+        self.reply_picker = None;
         self.history = History::default();
+    }
+
+    fn open_reply_picker(&mut self) {
+        let Some(room) = self.timeline else { return };
+        if self
+            .composers
+            .get(&room)
+            .is_some_and(|composer| composer.sending.is_some())
+        {
+            return;
+        }
+        let messages: Vec<_> = self
+            .history
+            .messages
+            .values()
+            .rev()
+            .filter(|message| message.id > 0 && message.service.is_none())
+            .map(|message| message.id)
+            .collect();
+        let mut selected = ListState::default();
+        selected.select((!messages.is_empty()).then_some(0));
+        self.reply_picker = Some(ReplyPicker { messages, selected });
+    }
+
+    fn reply_key(&mut self, key: KeyCode) {
+        if matches!(key, KeyCode::Esc | KeyCode::Char('r')) {
+            self.reply_picker = None;
+            return;
+        }
+        let Some(picker) = &mut self.reply_picker else {
+            return;
+        };
+        let Some(index) = picker.selected.selected() else {
+            return;
+        };
+        match key {
+            KeyCode::Up | KeyCode::Char('k') => {
+                picker.selected.select(Some(index.saturating_sub(1)))
+            }
+            KeyCode::Down | KeyCode::Char('j') => picker
+                .selected
+                .select(Some((index + 1).min(picker.messages.len() - 1))),
+            KeyCode::Enter => {
+                let id = picker.messages[index];
+                let Some(room) = self.current_room() else {
+                    return;
+                };
+                let Some(target) = self.history.messages.get(&id) else {
+                    return;
+                };
+                let reply = ReplyTarget {
+                    message_id: id,
+                    preview: self.reply_preview(target, room.kind),
+                };
+                let composer = self.composers.entry(room.id).or_default();
+                if composer.sending.is_none() {
+                    composer.reply_to = Some(reply);
+                    composer.error = None;
+                    self.reply_picker = None;
+                    self.editing = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn current_room(&self) -> Option<&Conversation> {
+        self.timeline
+            .and_then(|id| self.rooms.iter().find(|room| room.id == id))
     }
 
     fn pending_page(&self) -> Option<Page> {
@@ -379,11 +466,13 @@ impl Chat {
             }
             helper::Event::User { user } => {
                 self.users.insert(user.id, clean(&user.name, 255, false));
-                return self
-                    .history
-                    .messages
-                    .values()
-                    .any(|message| message.sender_id == Some(user.id));
+                return self.history.messages.values().any(|message| {
+                    message.sender_id == Some(user.id)
+                        || message
+                            .reply_to
+                            .as_ref()
+                            .is_some_and(|reply| reply.sender_id == Some(user.id))
+                });
             }
             helper::Event::Message { message }
                 if message.state == MessageState::Sent
@@ -509,21 +598,75 @@ impl Chat {
             Some(label) => format!("{label} {text}"),
             None => text,
         };
-        let bubble = if inline_photo && body.is_empty() {
-            Vec::new()
-        } else {
-            message_bubble(&body, width, message.outgoing)
-        };
-        if message.outgoing || conversation_kind == ConversationKind::Direct {
-            return bubble;
+        let mut lines = Vec::new();
+        if !message.outgoing && conversation_kind != ConversationKind::Direct {
+            lines.push(Line::from(Span::styled(
+                self.sender_name(message).to_owned(),
+                Modifier::BOLD,
+            )));
         }
 
-        let sender = message
-            .sender_id
-            .and_then(|id| self.users.get(&id))
-            .map_or("Unknown", String::as_str);
-        let author = Line::from(Span::styled(sender.to_owned(), Modifier::BOLD));
-        std::iter::once(author).chain(bubble).collect()
+        if let Some(reply) = &message.reply_to {
+            let quote = format!("↪ {}", self.reply_quote(reply, conversation_kind));
+            if let Some(line) = textwrap::wrap(&quote, width).into_iter().next() {
+                let alignment = if message.outgoing {
+                    Alignment::Right
+                } else {
+                    Alignment::Left
+                };
+                lines.push(Line::styled(line.into_owned(), Modifier::DIM).alignment(alignment));
+            }
+        }
+
+        if !inline_photo || !body.is_empty() {
+            lines.extend(message_bubble(&body, width, message.outgoing));
+        }
+        lines
+    }
+
+    fn sender_name(&self, message: &Message) -> &str {
+        if message.outgoing {
+            "You"
+        } else {
+            message
+                .sender_id
+                .and_then(|id| self.users.get(&id))
+                .map_or("Unknown", String::as_str)
+        }
+    }
+
+    fn reply_preview(&self, message: &Message, kind: ConversationKind) -> String {
+        let snippet = message_snippet(message);
+        if kind == ConversationKind::Direct && !message.outgoing {
+            snippet
+        } else {
+            format!("{} · {snippet}", self.sender_name(message))
+        }
+    }
+
+    fn reply_quote(&self, reply: &MessageReply, kind: ConversationKind) -> String {
+        let original = reply
+            .message_id
+            .and_then(|id| self.history.messages.get(&id));
+        let mut snippet = clean(reply.text.trim(), 84, false);
+        if snippet.is_empty() {
+            snippet =
+                original.map_or_else(|| "Original message unavailable".into(), message_snippet);
+        }
+        if kind == ConversationKind::Direct {
+            return snippet;
+        }
+        let sender = original
+            .map(|message| self.sender_name(message))
+            .or_else(|| {
+                reply
+                    .sender_id
+                    .and_then(|id| self.users.get(&id).map(String::as_str))
+            });
+        match sender {
+            Some(name) => format!("{name} · {snippet}"),
+            None => snippet,
+        }
     }
 
     fn draw(&mut self, frame: &mut Frame<'_>, photos: &mut Photos, reels: &mut Reels) {
@@ -555,10 +698,19 @@ impl Chat {
             return;
         }
 
+        if self.reply_picker.is_some() {
+            self.draw_reply_picker(frame, conversation, footer);
+            return;
+        }
+
         let room = self
             .timeline
             .and_then(|id| self.rooms.iter().find(|room| room.id == id));
-        let composer_height = if room.is_some() && conversation.height >= 6 {
+        let composer = room.and_then(|room| self.composers.get(&room.id));
+        let has_reply = composer.is_some_and(|composer| composer.reply_to.is_some());
+        let composer_height = if has_reply && conversation.height >= 7 {
+            4
+        } else if room.is_some() && conversation.height >= 6 {
             3
         } else {
             0
@@ -666,7 +818,6 @@ impl Chat {
                 photos.draw(frame, inner, id, row, offset, outgoing);
             }
         }
-        let composer = room.and_then(|room| self.composers.get(&room.id));
         if composer_height > 0 {
             composer
                 .unwrap_or(&Composer::default())
@@ -683,6 +834,8 @@ impl Chat {
             page.loading_text()
         } else if self.history.at_start && !self.editing {
             "Start of available history   PgDn Newer   End Latest"
+        } else if self.editing && has_reply {
+            "Enter Send   Ctrl+R Clear reply   PgUp/PgDn Scroll   Esc Chats"
         } else if self.editing {
             "Enter Send   PgUp/PgDn Scroll   Ctrl+End Latest   Esc Chats"
         } else {
@@ -690,6 +843,54 @@ impl Chat {
         };
         frame.render_widget(Paragraph::new(footer_text), footer);
     }
+
+    fn draw_reply_picker(&mut self, frame: &mut Frame<'_>, area: Rect, footer: Rect) {
+        let Some(room) = self.current_room() else {
+            return;
+        };
+        let Some(picker) = &self.reply_picker else {
+            return;
+        };
+        let items: Vec<_> = picker
+            .messages
+            .iter()
+            .map(|id| {
+                self.history.messages.get(id).map_or_else(
+                    || "Message no longer available".to_owned(),
+                    |message| self.reply_preview(message, room.kind),
+                )
+            })
+            .collect();
+        let block = Block::bordered().title(" Reply to a message ");
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if items.is_empty() {
+            frame.render_widget(Paragraph::new("No messages available to reply to"), inner);
+        } else if let Some(picker) = &mut self.reply_picker {
+            let list = List::new(items)
+                .highlight_symbol("› ")
+                .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+            frame.render_stateful_widget(list, inner, &mut picker.selected);
+        }
+        frame.render_widget(
+            Paragraph::new("↑/↓ Select   Enter Reply   Esc Chats"),
+            footer,
+        );
+    }
+}
+
+fn message_snippet(message: &Message) -> String {
+    let text = clean(message.text.trim(), 84, false);
+    if !text.is_empty() {
+        return text;
+    }
+    if let Some(unsupported) = &message.unsupported {
+        return clean(unsupported, 84, false);
+    }
+    if let Some(media) = &message.media {
+        return format!("[{}]", clean(&media.kind, 40, false));
+    }
+    "Message".into()
 }
 
 fn wrap_lines(text: &str, width: usize) -> Vec<Line<'static>> {
@@ -769,6 +970,7 @@ mod tests {
             entities: Vec::new(),
             link_preview: None,
             media: None,
+            reply_to: None,
             service: None,
             unsupported: None,
             state: MessageState::Sent,
@@ -840,6 +1042,7 @@ mod tests {
                 entities: Vec::new(),
                 link_preview: None,
                 media: None,
+                reply_to: None,
                 service: None,
                 unsupported: None,
                 state: MessageState::Sent,
@@ -847,5 +1050,55 @@ mod tests {
         }));
         assert!(!chat.composers.contains_key(&1));
         assert_eq!(chat.history.messages[&42].text, "Keep this draft");
+    }
+
+    #[test]
+    fn reply_selection_stays_on_the_chosen_message_when_a_new_one_arrives() {
+        let room = Conversation {
+            id: 1,
+            network: Network::Instagram,
+            title: "Alice".into(),
+            kind: ConversationKind::Direct,
+        };
+        let mut chat = Chat {
+            rooms: vec![room],
+            timeline: Some(1),
+            ..Chat::default()
+        };
+        for id in [11, 12] {
+            let message = serde_json::from_value(json!({
+                "id": id, "chat_id": 1, "outgoing": false, "text": format!("Message {id}")
+            }))
+            .unwrap();
+            chat.history.insert_live(message);
+        }
+        chat.open_reply_picker();
+        chat.history.insert_live(
+            serde_json::from_value(json!({
+                "id": 13, "chat_id": 1, "outgoing": false, "text": "New message"
+            }))
+            .unwrap(),
+        );
+        chat.reply_key(KeyCode::Enter);
+
+        assert!(chat.editing);
+        let target = chat.composers[&1].reply_to.as_ref().unwrap();
+        assert_eq!(target.message_id, 12);
+        assert_eq!(target.preview, "Message 12");
+    }
+
+    #[test]
+    fn a_reply_renders_the_quote_above_the_message() {
+        let chat = Chat::default();
+        let reply = serde_json::from_value(json!({
+            "id": 20, "chat_id": 1, "outgoing": true, "text": "Yes",
+            "reply_to": {"message_id": 12, "sender_id": 4, "text": "Can you make it?"}
+        }))
+        .unwrap();
+        let lines = chat.message_lines(&reply, 36, ConversationKind::Direct, false);
+
+        assert_eq!(lines[0].spans[0].content, "↪ Can you make it?");
+        assert_eq!(lines[0].alignment, Some(Alignment::Right));
+        assert_eq!(lines[1].spans[1].content, "Yes");
     }
 }

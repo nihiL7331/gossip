@@ -2,7 +2,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::Rect,
-    text::Span,
+    style::Modifier,
+    text::{Line, Span},
     widgets::{Block, Paragraph},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -15,12 +16,18 @@ pub enum Send {
     Message(i64),
 }
 
+pub struct ReplyTarget {
+    pub message_id: i64,
+    pub preview: String,
+}
+
 #[derive(Default)]
 pub struct Composer {
     text: String,
     cursor: usize,
     pub sending: Option<Send>,
     pub error: Option<String>,
+    pub reply_to: Option<ReplyTarget>,
 }
 
 impl Composer {
@@ -29,6 +36,10 @@ impl Composer {
             return;
         }
         match key.code {
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.reply_to = None;
+                self.error = None;
+            }
             KeyCode::Left => self.cursor = self.previous(),
             KeyCode::Right => self.cursor = self.next(),
             KeyCode::Home => self.cursor = 0,
@@ -76,14 +87,27 @@ impl Composer {
     pub fn draw(&self, frame: &mut Frame<'_>, area: Rect, editing: bool) {
         let title = if self.sending.is_some() {
             " Sending… "
+        } else if self.reply_to.is_some() {
+            " Reply "
         } else {
             " Message "
         };
         let block = Block::bordered().title(title);
-        let inner = block.inner(area);
+        let mut inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.is_empty() {
             return;
+        }
+
+        if let Some(reply) = &self.reply_to
+            && inner.height > 1
+        {
+            frame.render_widget(
+                Paragraph::new(Line::styled(format!("↪ {}", reply.preview), Modifier::DIM)),
+                Rect::new(inner.x, inner.y, inner.width, 1),
+            );
+            inner.y += 1;
+            inner.height -= 1;
         }
 
         if self.text.is_empty() && !editing {
@@ -159,5 +183,21 @@ mod tests {
         composer.edit(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
         composer.edit(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::SHIFT));
         assert_eq!(composer.message(), Some("A!B C"));
+    }
+
+    #[test]
+    fn clearing_the_quote_keeps_the_draft() {
+        let mut composer = Composer {
+            reply_to: Some(ReplyTarget {
+                message_id: 12,
+                preview: "Question".into(),
+            }),
+            ..Composer::default()
+        };
+        composer.paste("My draft");
+        composer.edit(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+
+        assert!(composer.reply_to.is_none());
+        assert_eq!(composer.message(), Some("My draft"));
     }
 }
