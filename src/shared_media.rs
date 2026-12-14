@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     ffi::OsString,
     future, io,
@@ -51,21 +52,50 @@ impl Video {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InstagramLink<'a> {
-    Post { code: &'a str, url: &'a str },
+    Post {
+        code: &'a str,
+        url: &'a str,
+    },
     Reel(&'a str),
     ReelShare(&'a str),
+    Story {
+        media_id: &'a str,
+        reel_id: Option<&'a str>,
+        username: Option<&'a str>,
+        url: &'a str,
+    },
 }
 
 impl<'a> InstagramLink<'a> {
-    fn code(self) -> Option<&'a str> {
+    fn code(self) -> Option<Cow<'a, str>> {
         match self {
-            Self::Post { code, .. } | Self::Reel(code) => Some(code),
+            Self::Post { code, .. } | Self::Reel(code) => Some(Cow::Borrowed(code)),
+            Self::Story {
+                media_id,
+                reel_id: Some(reel_id),
+                ..
+            } => Some(Cow::Owned(format!("story-{media_id}-{reel_id}"))),
+            Self::Story {
+                media_id,
+                reel_id: None,
+                ..
+            } => Some(Cow::Owned(format!("story-{media_id}"))),
             Self::ReelShare(_) => None,
         }
     }
 
+    fn username(self) -> Option<&'a str> {
+        match self {
+            Self::Story { username, .. } => username,
+            _ => None,
+        }
+    }
+
     fn same_target(self, other: Self) -> bool {
-        self == other || self.code().zip(other.code()).is_some_and(|(a, b)| a == b)
+        match (self, other) {
+            (Self::Story { media_id: a, .. }, Self::Story { media_id: b, .. }) => a == b,
+            _ => self == other || self.code().zip(other.code()).is_some_and(|(a, b)| a == b),
+        }
     }
 }
 
@@ -128,12 +158,24 @@ impl<'a> MediaPreview<'a> {
         self.has_video() || matches!(self.link, Some(InstagramLink::Reel(_)))
     }
 
-    fn code(self) -> Option<&'a str> {
+    fn code(self) -> Option<Cow<'a, str>> {
         self.link.and_then(InstagramLink::code)
+    }
+
+    fn username(self) -> Option<&'a str> {
+        self.link.and_then(InstagramLink::username)
     }
 
     pub fn is_post(self) -> bool {
         matches!(self.link, Some(InstagramLink::Post { .. }))
+    }
+
+    pub fn is_story(self) -> bool {
+        matches!(self.link, Some(InstagramLink::Story { .. }))
+    }
+
+    pub fn is_viewable(self) -> bool {
+        self.is_post() || self.is_story()
     }
 
     pub fn has_link(self) -> bool {
@@ -143,6 +185,7 @@ impl<'a> MediaPreview<'a> {
     pub fn label(self) -> &'static str {
         match self.link {
             Some(InstagramLink::Post { .. }) => "Post",
+            Some(InstagramLink::Story { .. }) => "Story",
             Some(_) => "Reel",
             None => "Video",
         }
@@ -173,6 +216,8 @@ struct PostViewer {
     slide: usize,
     caption_scroll: u16,
     url: String,
+    story: bool,
+    fallback_thumbnail: Option<i32>,
 }
 
 enum Viewer {
@@ -194,7 +239,7 @@ impl PostViewer {
 #[derive(Clone, Copy)]
 enum Load {
     Thumbnail,
-    ViewPost,
+    ViewPost { story: bool },
     Play { in_terminal: bool },
 }
 
@@ -308,11 +353,11 @@ impl SharedMedia {
             return preview.thumbnail;
         }
         let code = preview.code()?;
-        if let Some(resolved) = self.resolved(code) {
+        if let Some(resolved) = self.resolved(&code) {
             return resolved.thumbnail;
         }
-        if self.instagram_ready && self.visible_code.is_none() {
-            self.visible_code = Some(code.to_owned());
+        if !preview.is_story() && self.instagram_ready && self.visible_code.is_none() {
+            self.visible_code = Some(code.into_owned());
         }
         None
     }
@@ -321,7 +366,7 @@ impl SharedMedia {
         if self.pending.is_none()
             && let Some(code) = self.visible_code.take()
         {
-            self.resolve(code, Load::Thumbnail, helper).await?;
+            self.resolve(code, None, Load::Thumbnail, helper).await?;
         }
         Ok(())
     }
@@ -343,14 +388,15 @@ impl SharedMedia {
         let load = Load::Play { in_terminal };
         if let Some(video) = preview
             .video
-            .or_else(|| self.resolved(preview.code()?)?.video)
+            .or_else(|| self.resolved(&preview.code()?)?.video)
         {
             if self.pending.is_some() {
                 self.cancel(helper).await?;
             }
             self.download_video(video, in_terminal, helper).await?;
         } else if let Some(code) = preview.code() {
-            self.open_resolved(code, load, helper).await?;
+            self.open_resolved(&code, preview.username(), load, helper)
+                .await?;
         }
         Ok(())
     }
@@ -360,24 +406,32 @@ impl SharedMedia {
         preview: MediaPreview<'_>,
         helper: &mut Helper,
     ) -> io::Result<()> {
-        let Some(InstagramLink::Post { code, url }) = preview.link else {
+        let Some(code) = preview.code() else {
             return Ok(());
         };
+        let (url, story) = match preview.link {
+            Some(InstagramLink::Post { url, .. }) => (url, false),
+            Some(InstagramLink::Story { url, .. }) => (url, true),
+            _ => return Ok(()),
+        };
         let post = self
-            .resolved(code)
+            .resolved(&code)
             .and_then(|resolved| resolved.post.clone());
         let mut viewer = PostViewer {
             post: None,
-            slide: shared_slide(url),
+            slide: if story { 0 } else { shared_slide(url) },
             caption_scroll: 0,
             url: url.to_owned(),
+            story,
+            fallback_thumbnail: preview.thumbnail,
         };
         self.status.clear();
         if let Some(post) = post {
             self.cancel(helper).await?;
             viewer.set_post(post);
         } else {
-            self.open_resolved(code, Load::ViewPost, helper).await?;
+            self.open_resolved(&code, preview.username(), Load::ViewPost { story }, helper)
+                .await?;
         }
         self.viewer = Some(Viewer::Post(viewer));
         self.start_post_audio(helper).await
@@ -390,9 +444,33 @@ impl SharedMedia {
         Ok(())
     }
 
+    pub async fn play_media(
+        &mut self,
+        media: &Media,
+        in_terminal: bool,
+        helper: &mut Helper,
+    ) -> io::Result<()> {
+        let Some(video) = Video::from_media(media) else {
+            return Ok(());
+        };
+        self.stop_voice().await;
+        if self.external.is_some()
+            || self.pending.as_ref().is_some_and(|pending| {
+                matches!(pending.work, Work::Video { .. } | Work::Audio { .. })
+            })
+        {
+            return Ok(());
+        }
+        if self.pending.is_some() {
+            self.cancel(helper).await?;
+        }
+        self.download_video(video, in_terminal, helper).await
+    }
+
     async fn open_resolved(
         &mut self,
         code: &str,
+        username: Option<&str>,
         load: Load,
         helper: &mut Helper,
     ) -> io::Result<()> {
@@ -408,7 +486,7 @@ impl SharedMedia {
             return Ok(());
         }
         self.cancel(helper).await?;
-        self.resolve(code.to_owned(), load, helper).await
+        self.resolve(code.to_owned(), username, load, helper).await
     }
 
     pub fn viewer_open(&self) -> bool {
@@ -492,14 +570,19 @@ impl SharedMedia {
             }
             Viewer::Post(viewer) => viewer,
         };
+        let kind = if viewer.story {
+            "Instagram story"
+        } else {
+            "Instagram post"
+        };
         let title = viewer.post.as_ref().map_or_else(
-            || " Instagram post ".to_owned(),
+            || format!(" {kind} "),
             |post| {
-                format!(
-                    " Instagram post · {}/{} ",
-                    viewer.slide + 1,
-                    post.media.len()
-                )
+                if viewer.story && post.media.len() == 1 {
+                    format!(" {kind} ")
+                } else {
+                    format!(" {kind} · {}/{} ", viewer.slide + 1, post.media.len())
+                }
             },
         );
         let block = Block::bordered().title(title);
@@ -536,6 +619,8 @@ impl SharedMedia {
                     caption,
                 );
             }
+        } else if let Some(id) = viewer.fallback_thumbnail {
+            photos.draw_post(frame, inner, Some(id), false);
         }
         let mut controls = String::new();
         if viewer
@@ -579,7 +664,9 @@ impl SharedMedia {
         if let Some(link) = preview.link {
             let url = match link {
                 InstagramLink::Reel(code) => format!("https://www.instagram.com/reel/{code}/"),
-                InstagramLink::Post { url, .. } | InstagramLink::ReelShare(url) => url.to_owned(),
+                InstagramLink::Post { url, .. }
+                | InstagramLink::Story { url, .. }
+                | InstagramLink::ReelShare(url) => url.to_owned(),
             };
             self.open_url(&url).await;
         }
@@ -594,10 +681,18 @@ impl SharedMedia {
         }
     }
 
-    async fn resolve(&mut self, code: String, load: Load, helper: &mut Helper) -> io::Result<()> {
-        let id = helper
-            .request("load_post", json!({"network": "instagram", "code": code}))
-            .await?;
+    async fn resolve(
+        &mut self,
+        code: String,
+        username: Option<&str>,
+        load: Load,
+        helper: &mut Helper,
+    ) -> io::Result<()> {
+        let mut params = json!({"network": "instagram", "code": code});
+        if let Some(username) = username {
+            params["username"] = json!(username);
+        }
+        let id = helper.request("load_post", params).await?;
         self.pending = Some(Pending {
             request: id,
             deadline: Instant::now() + TIMEOUT,
@@ -647,7 +742,7 @@ impl SharedMedia {
                             load_error(reply, "Instagram did not provide a playable video");
                     }
                 }
-                Load::ViewPost => {
+                Load::ViewPost { .. } => {
                     if let (Some(Viewer::Post(viewer)), Some(post)) = (&mut self.viewer, &post)
                         && !post.media.is_empty()
                     {
@@ -1029,7 +1124,8 @@ impl Load {
     fn status(self) -> &'static str {
         match self {
             Self::Thumbnail => "",
-            Self::ViewPost => "Opening post…",
+            Self::ViewPost { story: true } => "Opening story…",
+            Self::ViewPost { story: false } => "Opening post…",
             Self::Play { .. } => "Finding reel…",
         }
     }
@@ -1125,8 +1221,39 @@ fn instagram_link(url: &str) -> Option<InstagramLink<'_>> {
     {
         return None;
     }
-    let path = path.split(['?', '#']).next()?.trim_end_matches('/');
+    let (path, query) = match path.split_once('?') {
+        Some((path, rest)) => (path, rest.split('#').next()),
+        None => (path.split('#').next()?, None),
+    };
+    let path = path.trim_end_matches('/');
     let (prefix, code) = path.rsplit_once('/')?;
+    if let Some(user) = prefix.strip_prefix("stories/") {
+        if !(1..=24).contains(&code.len()) || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        if user.is_empty()
+            || user.len() > 30
+            || !user
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.'))
+        {
+            return None;
+        }
+        let reel_id = query.and_then(|query| {
+            query
+                .split('&')
+                .find_map(|arg| arg.strip_prefix("reel_id="))
+                .filter(|id| {
+                    (1..=24).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        });
+        return Some(InstagramLink::Story {
+            media_id: code,
+            reel_id,
+            username: (user != "direct").then_some(user),
+            url: trimmed,
+        });
+    }
     let kind = if let Some((user, kind)) = prefix.split_once('/') {
         if user.is_empty()
             || !user
@@ -1178,12 +1305,36 @@ mod tests {
                 url: post
             })
         );
+        let story =
+            "https://www.instagram.com/stories/maya.lens/3400000000000000099/?reel_id=200200200";
+        assert_eq!(
+            instagram_link(story),
+            Some(InstagramLink::Story {
+                media_id: "3400000000000000099",
+                reel_id: Some("200200200"),
+                username: Some("maya.lens"),
+                url: story,
+            })
+        );
+        let direct_story =
+            "https://www.instagram.com/stories/direct/3400000000000000099?reel_id=200200200";
+        assert_eq!(
+            instagram_link(direct_story),
+            Some(InstagramLink::Story {
+                media_id: "3400000000000000099",
+                reel_id: Some("200200200"),
+                username: None,
+                url: direct_story,
+            })
+        );
         for invalid in [
             "https://instagram.com.example.org/reel/Ab/",
             "https://instagram.com@other.example/reel/Ab/",
             "https://instagram.com/p/Ab/extra",
             "https://instagram.com/reel/Ab/extra",
             "https://instagram.com/reel/%2fetc",
+            "https://instagram.com/stories/maya.lens/notdigits/",
+            "https://instagram.com/stories/maya.lens/",
         ] {
             assert_eq!(instagram_link(invalid), None);
         }

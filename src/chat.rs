@@ -50,11 +50,12 @@ use crate::{
     photos::{self, ImageFiles, Photos},
     settings::{REACTION_KEYS, Settings},
     shared_media::{MediaPreview, SharedMedia},
+    stories::Stories,
     voice::{PROGRESS_STEPS, VoiceProgress},
 };
 
 const BROWSE_CONTROLS: &str =
-    "↑/↓ Chats   n/N Unread   Enter Write   t Settings   PgUp/PgDn Scroll   q Quit";
+    "↑/↓ Chats   n/N Unread   s Stories   Enter Write   t Settings   q Quit";
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -220,6 +221,7 @@ enum MessageAction {
     Listen,
     PlayWindow,
     OpenPost,
+    OpenStory,
     OpenImage,
     OpenInstagram,
     OpenLink(usize),
@@ -281,6 +283,7 @@ enum MouseUpdate {
 struct Chat {
     appearance: Appearance,
     settings: Option<Settings>,
+    stories: Stories,
     demo: bool,
     pointer: Pointer,
     reaction_input: String,
@@ -441,6 +444,8 @@ async fn run(
                         if key.kind == KeyEventKind::Press || key.code != KeyCode::Enter {
                             shared_media.viewer_key(key.code, chat.terminal_video(), helper).await?;
                         }
+                    } else if chat.stories.is_open() {
+                        chat.stories.key(key, chat.terminal_video(), helper, &mut shared_media).await?;
                     } else if chat.history_restore.pin.is_some() {
                         chat.history_restore.key(key, helper).await?;
                     } else if chat.settings.is_some() {
@@ -495,6 +500,8 @@ async fn run(
                             KeyCode::Char('q') => return Ok(()),
                             KeyCode::Char('t') if key.kind == KeyEventKind::Press
                                 && key.modifiers.is_empty() => chat.settings = Some(Settings::new()),
+                            KeyCode::Char('s') if key.kind == KeyEventKind::Press
+                                && key.modifiers.is_empty() => chat.stories.open(helper).await?,
                             KeyCode::Up | KeyCode::Char('k') => chat.select_room(-1),
                             KeyCode::Down | KeyCode::Char('j') => chat.select_room(1),
                             KeyCode::Char('r') if key.kind == KeyEventKind::Press
@@ -518,6 +525,7 @@ async fn run(
                     };
                     shared_media.viewer_key(code, chat.terminal_video(), helper).await?;
                 }
+                Some(Event::Mouse(_)) if chat.stories.is_open() => continue,
                 Some(Event::Mouse(mouse)) => {
                     match chat.mouse_event(mouse, helper, &mut shared_media).await? {
                         MouseUpdate::Ignore => continue,
@@ -527,6 +535,9 @@ async fn run(
                             open_room = true;
                         }
                     }
+                }
+                Some(Event::Paste(text)) if chat.stories.is_open() => {
+                    chat.stories.paste(&text);
                 }
                 Some(Event::Paste(text)) if chat.settings.is_some() => {
                     if let Some(settings) = &mut chat.settings { settings.paste(&text); }
@@ -624,6 +635,7 @@ async fn run(
                         }
                     } else if !chat.finish_message_action(&reply) && !photos.handle_reply(&reply)
                         && !shared_media.handle_reply(&reply, helper).await?
+                        && !chat.stories.handle_reply(&reply, helper).await?
                         && !chat.send_reply(reply)
                     {
                         continue;
@@ -981,6 +993,7 @@ impl Chat {
                     | MessageAction::Listen
                     | MessageAction::PlayWindow
                     | MessageAction::OpenPost
+                    | MessageAction::OpenStory
                     | MessageAction::OpenImage
                     | MessageAction::OpenInstagram
                     | MessageAction::OpenLink(_)
@@ -1007,6 +1020,7 @@ impl Chat {
                     action @ (MessageAction::Play
                     | MessageAction::PlayWindow
                     | MessageAction::OpenPost
+                    | MessageAction::OpenStory
                     | MessageAction::OpenInstagram),
                 ),
                 KeyCode::Enter,
@@ -1018,7 +1032,9 @@ impl Chat {
                     .and_then(MediaPreview::from_message)
                 {
                     match action {
-                        MessageAction::OpenPost => shared_media.view_post(preview, helper).await?,
+                        MessageAction::OpenPost | MessageAction::OpenStory => {
+                            shared_media.view_post(preview, helper).await?
+                        }
                         MessageAction::OpenInstagram => shared_media.open_browser(preview).await,
                         _ => {
                             let in_terminal =
@@ -1134,7 +1150,9 @@ impl Chat {
             actions.push(MessageAction::OpenImage);
         }
         if let Some(preview) = preview {
-            actions.push(if preview.is_post() {
+            actions.push(if preview.is_story() {
+                MessageAction::OpenStory
+            } else if preview.is_post() {
                 MessageAction::OpenPost
             } else if preview.can_play() {
                 MessageAction::Play
@@ -1163,12 +1181,12 @@ impl Chat {
         if self.can_delete(id) {
             actions.push(MessageAction::Delete);
         }
-        if preview
-            .is_some_and(|preview| preview.has_link() && (preview.can_play() || preview.is_post()))
-        {
+        if preview.is_some_and(|preview| {
+            preview.has_link() && (preview.can_play() || preview.is_viewable())
+        }) {
             actions.push(MessageAction::OpenInstagram);
         }
-        if preview.is_some_and(|preview| preview.is_post() && preview.has_video()) {
+        if preview.is_some_and(|preview| preview.is_viewable() && preview.has_video()) {
             actions.push(MessageAction::Play);
         }
         if self.terminal_video() && preview.is_some_and(MediaPreview::can_play) {
@@ -1564,7 +1582,8 @@ impl Chat {
                 .collect();
         }
         let preview = MediaPreview::from_message(message);
-        let text = clean(&message.text, 4000, true);
+        let raw_text = visible_text(message, preview);
+        let text = clean(raw_text, 4000, true);
         let text_len = text.len();
         let attachment = message
             .unsupported
@@ -1633,11 +1652,14 @@ impl Chat {
                 .iter()
                 .filter_map(|link| {
                     let raw = link.range.as_ref()?;
+                    if raw.end > raw_text.len() {
+                        return None;
+                    }
                     let index = targets
                         .iter()
                         .position(|target| *target == link.target.as_ref())?;
-                    let start = prefix + clean(&message.text[..raw.start], 4000, true).len();
-                    let end = prefix + clean(&message.text[..raw.end], 4000, true).len();
+                    let start = prefix + clean(&raw_text[..raw.start], 4000, true).len();
+                    let end = prefix + clean(&raw_text[..raw.end], 4000, true).len();
                     (start < end).then_some((start..end, index))
                 })
                 .collect::<Vec<_>>();
@@ -1749,6 +1771,16 @@ impl Chat {
         );
         if shared_media.viewer_open() {
             shared_media.draw_viewer(frame, photos, self.terminal_video());
+            return;
+        }
+        if self.stories.is_open() {
+            self.stories.draw(
+                frame,
+                photos,
+                chrome,
+                self.terminal_video(),
+                shared_media.status(),
+            );
             return;
         }
         let room_title = self
@@ -2363,6 +2395,7 @@ impl Chat {
                     MessageAction::Listen => " Listen ",
                     MessageAction::PlayWindow => " Play in window ",
                     MessageAction::OpenPost => " Open post ",
+                    MessageAction::OpenStory => " Open story ",
                     MessageAction::OpenImage => " Open image ",
                     MessageAction::Reply => " Reply ",
                     MessageAction::React => " React ",
@@ -2523,13 +2556,23 @@ fn selectable(message: &Message) -> bool {
     message.id > 0 && message.service.is_none()
 }
 
-fn message_snippet(message: &Message) -> String {
-    if let Some(preview) =
-        MediaPreview::from_message(message).filter(|preview| preview.preview_only)
+fn visible_text<'a>(message: &'a Message, preview: Option<MediaPreview<'_>>) -> &'a str {
+    let text = message.text.as_str();
+    if let Some(preview) = preview.filter(|preview| preview.is_story())
+        && let Some((before, last)) = text.rsplit_once('\n')
+        && preview.covers_link(last.trim())
     {
+        return before;
+    }
+    text
+}
+
+fn message_snippet(message: &Message) -> String {
+    let preview = MediaPreview::from_message(message);
+    if let Some(preview) = preview.filter(|preview| preview.preview_only) {
         return preview.label().into();
     }
-    let text = clean(message.text.trim(), 84, false);
+    let text = clean(visible_text(message, preview).trim(), 84, false);
     if !text.is_empty() {
         return text;
     }
@@ -3075,6 +3118,46 @@ mod tests {
                     MessageAction::Reply,
                     MessageAction::React,
                     MessageAction::Delete,
+                    MessageAction::OpenInstagram,
+                ]
+        );
+    }
+
+    #[test]
+    fn a_story_reply_shows_clean_text_a_story_preview_and_open_story_action() {
+        let url =
+            "https://www.instagram.com/stories/maya.lens/3400000000000000099/?reel_id=200200200";
+        let message: Message = serde_json::from_value(json!({
+            "id": 21,
+            "chat_id": 1,
+            "outgoing": false,
+            "text": format!("Haha no way!\n{url}"),
+            "link_preview": {
+                "url": url,
+                "title": "Replied to your story",
+                "image": {"file_id": 42}
+            }
+        }))
+        .unwrap();
+        let preview = MediaPreview::from_message(&message).expect("story preview");
+        assert!(preview.is_story());
+        assert!(!preview.preview_only);
+        assert_eq!(preview.label(), "Story");
+        assert_eq!(message_snippet(&message), "Haha no way!");
+
+        let mut chat = Chat::default();
+        let lines = chat.message_text_lines(&message, 80, ConversationKind::Direct, false, true);
+        let rendered: String = lines.iter().map(ToString::to_string).collect();
+        assert!(rendered.contains("Haha no way!"));
+        assert!(!rendered.contains("instagram.com/stories"));
+
+        chat.history.insert_live(message);
+        assert!(
+            chat.message_actions(21)
+                == [
+                    MessageAction::OpenStory,
+                    MessageAction::Reply,
+                    MessageAction::React,
                     MessageAction::OpenInstagram,
                 ]
         );

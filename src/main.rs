@@ -8,6 +8,7 @@ mod links;
 mod photos;
 mod settings;
 mod shared_media;
+mod stories;
 mod voice;
 
 use std::{env, error::Error, ffi::OsString, io::IsTerminal};

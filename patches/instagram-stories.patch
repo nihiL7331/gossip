@@ -1,0 +1,1228 @@
+diff --git a/helper/internal/backend/link.go b/helper/internal/backend/link.go
+index df9510b..e98aed3 100644
+--- a/helper/internal/backend/link.go
++++ b/helper/internal/backend/link.go
+@@ -101,6 +101,16 @@ type PostLoader interface {
+ 	LoadPost(ctx context.Context, code, username string, box Box) (proto.Post, error)
+ }
+ 
++// StoryClient is a network whose stories can be listed, viewed, liked, and
++// replied to (Instagram).
++type StoryClient interface {
++	LoadStories(ctx context.Context) ([]proto.StoryTrayItem, error)
++	LoadStoryReel(ctx context.Context, reelID, username string, box Box) (proto.StoryReel, error)
++	MarkStorySeen(ctx context.Context, reelID, ownerID, mediaID, username string, takenAt int64) error
++	LikeStory(ctx context.Context, mediaID, username string, liked bool) error
++	ReplyStory(ctx context.Context, reelID, ownerID, mediaID, username, text string) error
++}
++
+ // PostCode reports whether s can be a post's code in a link: Instagram's
+ // shortcodes and Threads' are letters, digits, '-' and '_' (a private
+ // account's longer than a public one's).
+diff --git a/helper/internal/fake/stories.go b/helper/internal/fake/stories.go
+new file mode 100644
+index 0000000..3b338f7
+--- /dev/null
++++ b/helper/internal/fake/stories.go
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package fake
++
++import (
++	"context"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/erictran308/tuimeta/helper/internal/backend"
++	"github.com/erictran308/tuimeta/helper/internal/proto"
++)
++
++var _ backend.StoryClient = (*Fake)(nil)
++
++func (f *Fake) LoadStories(_ context.Context) ([]proto.StoryTrayItem, error) {
++	if f.net != proto.Instagram {
++		return nil, proto.Err(proto.Unsupported, f.net.Title()+" has no stories in tuimeta.")
++	}
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	w, err := f.world()
++	if err != nil {
++		return nil, err
++	}
++	now := time.Now().Unix()
++	out := make([]proto.StoryTrayItem, 0, 2)
++	for i, p := range w.feed {
++		if i >= 2 {
++			break
++		}
++		id := strconv.Itoa(7000 + i)
++		out = append(out, proto.StoryTrayItem{
++			ReelID:   id,
++			UserID:   id,
++			Username: p.Author.Username,
++			Name:     p.Author.Name,
++			Photo:    p.Author.Photo,
++			Latest:   now - int64(i*600),
++			Seen:     0,
++			Unseen:   i == 0,
++			Count:    max(len(p.Media), 1),
++		})
++	}
++	return out, nil
++}
++
++func (f *Fake) LoadStoryReel(_ context.Context, reelID, _ string, _ backend.Box) (proto.StoryReel, error) {
++	if f.net != proto.Instagram {
++		return proto.StoryReel{}, proto.Err(proto.Unsupported, f.net.Title()+" has no stories in tuimeta.")
++	}
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	w, err := f.world()
++	if err != nil {
++		return proto.StoryReel{}, err
++	}
++	idx, err := strconv.Atoi(reelID)
++	if err != nil || idx < 7000 || idx-7000 >= len(w.feed) {
++		return proto.StoryReel{}, proto.Err(proto.NotFound, "This story has expired or isn't available.")
++	}
++	p := w.feed[idx-7000]
++	now := time.Now().Unix()
++	items := make([]proto.StoryItem, 0, len(p.Media))
++	for i, m := range p.Media {
++		mediaID := strconv.Itoa(idx*100 + i)
++		items = append(items, proto.StoryItem{
++			MediaID:  mediaID,
++			TakenAt:  now - int64((len(p.Media)-i)*300),
++			URL:      "https://www.instagram.com/stories/" + p.Author.Username + "/" + mediaID + "/",
++			Media:    m,
++			Caption:  p.Caption,
++			CanReply: true,
++		})
++	}
++	return proto.StoryReel{
++		ReelID:   reelID,
++		OwnerID:  reelID,
++		Username: p.Author.Username,
++		Name:     p.Author.Name,
++		Items:    items,
++	}, nil
++}
++
++func (f *Fake) MarkStorySeen(_ context.Context, _, _, _, _ string, _ int64) error {
++	return nil
++}
++
++func (f *Fake) LikeStory(_ context.Context, _, _ string, _ bool) error {
++	return nil
++}
++
++func (f *Fake) ReplyStory(_ context.Context, _, _, _, _, text string) error {
++	if strings.TrimSpace(text) == "" {
++		return proto.Err(proto.BadRequest, "Reply text is empty.")
++	}
++	return nil
++}
+diff --git a/helper/internal/instagram/api.go b/helper/internal/instagram/api.go
+index 35a341c..9983675 100644
+--- a/helper/internal/instagram/api.go
++++ b/helper/internal/instagram/api.go
+@@ -15,6 +15,7 @@ import (
+ 	"go.mau.fi/mautrix-meta/pkg/instameow/slidetypes"
+ 	mcookies "go.mau.fi/mautrix-meta/pkg/messagix/cookies"
+ 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
++	"go.mau.fi/mautrix-meta/pkg/messagix/responses"
+ 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
+ 	"go.mau.fi/util/exhttp"
+ 
+@@ -72,6 +73,18 @@ type api interface {
+ 	// www.instagram.com, as from the post's page (referer), and returns the
+ 	// answer's body, also with an error when Instagram said why.
+ 	MediaInfo(ctx context.Context, pk, referer string) ([]byte, error)
++
++	// FetchReel fetches story items for reelIDs (optionally narrowed to mediaID).
++	FetchReel(ctx context.Context, reelIDs []string, mediaID string) (*responses.ReelInfoResponse, error)
++
++	// StoriesTray GETs the active stories tray on www.instagram.com.
++	StoriesTray(ctx context.Context) ([]byte, error)
++	// MarkStorySeen POSTs a story view receipt on www.instagram.com.
++	MarkStorySeen(ctx context.Context, form url.Values, referer string) ([]byte, error)
++	// LikeStory POSTs a story heart or unheart on www.instagram.com.
++	LikeStory(ctx context.Context, liked bool, mediaID, referer string) ([]byte, error)
++	// ReplyStory POSTs a direct reply to a story item on www.instagram.com.
++	ReplyStory(ctx context.Context, form url.Values, referer string) ([]byte, error)
+ }
+ 
+ // realAPI is instameow itself.
+@@ -179,6 +192,56 @@ func (r realAPI) MediaInfo(ctx context.Context, pk, referer string) ([]byte, err
+ 	return body, err
+ }
+ 
++func (r realAPI) StoriesTray(ctx context.Context) ([]byte, error) {
++	cli := r.GetHTTP()
++	base := r.GetEndpoint("base_url")
++	h := cli.BuildHeaders(true, false)
++	commentHeaders(h, base, base+"/")
++	_, body, err := cli.MakeRequest(ctx, base+"/api/v1/feed/reels_tray/", http.MethodGet, h, nil, types.NONE)
++	return body, err
++}
++
++func (r realAPI) MarkStorySeen(ctx context.Context, form url.Values, referer string) ([]byte, error) {
++	cli := r.GetHTTP()
++	base := r.GetEndpoint("base_url")
++	h := cli.BuildHeaders(true, false)
++	feedHeaders(h, base)
++	if referer != "" {
++		h.Set("referer", referer)
++	}
++	_, body, err := cli.MakeRequest(ctx, base+"/api/v1/stories/reel/seen", http.MethodPost, h, []byte(form.Encode()), types.FORM)
++	return body, err
++}
++
++func (r realAPI) LikeStory(ctx context.Context, liked bool, mediaID, referer string) ([]byte, error) {
++	cli := r.GetHTTP()
++	base := r.GetEndpoint("base_url")
++	h := cli.BuildHeaders(true, false)
++	feedHeaders(h, base)
++	if referer != "" {
++		h.Set("referer", referer)
++	}
++	path := "/api/v1/story_interactions/send_story_like"
++	if !liked {
++		path = "/api/v1/story_interactions/unsend_story_like/"
++	}
++	form := url.Values{"media_id": {mediaID}}
++	_, body, err := cli.MakeRequest(ctx, base+path, http.MethodPost, h, []byte(form.Encode()), types.FORM)
++	return body, err
++}
++
++func (r realAPI) ReplyStory(ctx context.Context, form url.Values, referer string) ([]byte, error) {
++	cli := r.GetHTTP()
++	base := r.GetEndpoint("base_url")
++	h := cli.BuildHeaders(true, false)
++	feedHeaders(h, base)
++	if referer != "" {
++		h.Set("referer", referer)
++	}
++	_, body, err := cli.MakeRequest(ctx, base+"/api/v1/direct_v2/threads/broadcast/reel_share/", http.MethodPost, h, []byte(form.Encode()), types.FORM)
++	return body, err
++}
++
+ // commentHeaders are feedHeaders for a GET from the post's page (referer;
+ // the site's own page without one).
+ func commentHeaders(h http.Header, base, referer string) {
+diff --git a/helper/internal/instagram/convert.go b/helper/internal/instagram/convert.go
+index 0910dcf..55941b3 100644
+--- a/helper/internal/instagram/convert.go
++++ b/helper/internal/instagram/convert.go
+@@ -440,7 +440,7 @@ func (b *Instagram) xma(c *chat, n *netMsg, content *slidetypes.MessageContentXM
+ 		n.unsupported = xmaLabel(x.TargetURL)
+ 		return
+ 	}
+-	title := cmp.Or(x.TitleText, x.HeaderTitleText, x.EyebrowText)
++	title := cmp.Or(x.TitleText, x.HeaderTitleText, x.EyebrowText, x.XMATitle)
+ 	n.preview = &proto.LinkPreview{URL: link, Title: title, Description: cmp.Or(x.SubtitleText, x.CaptionBodyText)}
+ 	if img := cmp.Or(x.PreviewImage, x.XMAPreviewImage); img != nil && webURL(img.URL) != "" {
+ 		id := b.register(fileKey("", img.URL, "preview"), img.URL, mimeOf(img.URL, proto.Photo), c, n)
+diff --git a/helper/internal/instagram/feed.go b/helper/internal/instagram/feed.go
+index 490452f..59f2b1b 100644
+--- a/helper/internal/instagram/feed.go
++++ b/helper/internal/instagram/feed.go
+@@ -825,11 +825,18 @@ func rowAttrs(rows map[string]*rowCount) []hlog.Attr {
+ // false when there's nothing to show (no media on Instagram's CDN, no
+ // address to open it at). f.mu is held.
+ func (b *Instagram) feedPost(f *feedState, m *feedMedia, box backend.Box, st *feedStats) (proto.Post, bool) {
++	return b.feedPostWithURL(f, m, box, st, "")
++}
++
++func (b *Instagram) feedPostWithURL(f *feedState, m *feedMedia, box backend.Box, st *feedStats, fallbackURL string) (proto.Post, bool) {
+ 	key := string(m.ID)
+ 	if key == "" {
+ 		key = string(m.Pk)
+ 	}
+ 	link := postURL(m.Code, m.ProductType)
++	if link == "" {
++		link = fallbackURL
++	}
+ 	if key == "" || link == "" {
+ 		st.noCode++
+ 		return proto.Post{}, false
+diff --git a/helper/internal/instagram/harness_test.go b/helper/internal/instagram/harness_test.go
+index 9f80777..f5415a6 100644
+--- a/helper/internal/instagram/harness_test.go
++++ b/helper/internal/instagram/harness_test.go
+@@ -19,6 +19,7 @@ import (
+ 	"go.mau.fi/mautrix-meta/pkg/instameow"
+ 	"go.mau.fi/mautrix-meta/pkg/instameow/slidetypes"
+ 	mcookies "go.mau.fi/mautrix-meta/pkg/messagix/cookies"
++	"go.mau.fi/mautrix-meta/pkg/messagix/responses"
+ 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
+ 
+ 	"github.com/erictran308/tuimeta/helper/internal/backend"
+@@ -176,6 +177,12 @@ type fakeAPI struct {
+ 	comments func(path string, query url.Values) ([]byte, error)
+ 	// mediaInfo answers MediaInfo: the body for the pk.
+ 	mediaInfo func(pk string) ([]byte, error)
++	// fetchReel answers FetchReel for stories.
++	fetchReel     func(reelIDs []string, mediaID string) (*responses.ReelInfoResponse, error)
++	storiesTray   func() ([]byte, error)
++	markStorySeen func(form url.Values, referer string) ([]byte, error)
++	likeStory     func(liked bool, mediaID, referer string) ([]byte, error)
++	replyStory    func(form url.Values, referer string) ([]byte, error)
+ }
+ 
+ func newFakeAPI(t testing.TB) *fakeAPI {
+@@ -417,6 +424,46 @@ func (f *fakeAPI) MediaInfo(ctx context.Context, pk, referer string) ([]byte, er
+ 	return f.mediaInfo(pk)
+ }
+ 
++func (f *fakeAPI) FetchReel(ctx context.Context, reelIDs []string, mediaID string) (*responses.ReelInfoResponse, error) {
++	f.record("FetchReel", [2]string{strings.Join(reelIDs, ","), mediaID})
++	if f.fetchReel == nil {
++		return &responses.ReelInfoResponse{Status: "ok"}, nil
++	}
++	return f.fetchReel(reelIDs, mediaID)
++}
++
++func (f *fakeAPI) StoriesTray(ctx context.Context) ([]byte, error) {
++	f.record("StoriesTray", nil)
++	if f.storiesTray == nil {
++		return []byte(`{"tray":[],"status":"ok"}`), nil
++	}
++	return f.storiesTray()
++}
++
++func (f *fakeAPI) MarkStorySeen(ctx context.Context, form url.Values, referer string) ([]byte, error) {
++	f.record("MarkStorySeen", form)
++	if f.markStorySeen == nil {
++		return []byte(`{"status":"ok"}`), nil
++	}
++	return f.markStorySeen(form, referer)
++}
++
++func (f *fakeAPI) LikeStory(ctx context.Context, liked bool, mediaID, referer string) ([]byte, error) {
++	f.record("LikeStory", map[string]any{"liked": liked, "media_id": mediaID})
++	if f.likeStory == nil {
++		return []byte(`{"status":"ok"}`), nil
++	}
++	return f.likeStory(liked, mediaID, referer)
++}
++
++func (f *fakeAPI) ReplyStory(ctx context.Context, form url.Values, referer string) ([]byte, error) {
++	f.record("ReplyStory", form)
++	if f.replyStory == nil {
++		return []byte(`{"status":"ok"}`), nil
++	}
++	return f.replyStory(form, referer)
++}
++
+ func sentMessage(id string, ms int64) slidetypes.SentMessage {
+ 	var sm slidetypes.SentMessage
+ 	sm.ID, sm.MessageID = id, id
+diff --git a/helper/internal/instagram/post.go b/helper/internal/instagram/post.go
+index 414af1a..62a5240 100644
+--- a/helper/internal/instagram/post.go
++++ b/helper/internal/instagram/post.go
+@@ -19,6 +19,7 @@ import (
+ 	"github.com/erictran308/tuimeta/helper/internal/backend"
+ 	"github.com/erictran308/tuimeta/helper/internal/hlog"
+ 	"github.com/erictran308/tuimeta/helper/internal/proto"
++	"go.mau.fi/mautrix-meta/pkg/messagix/responses"
+ )
+ 
+ const errPost = "Couldn't load this post from Instagram; try again."
+@@ -27,6 +28,8 @@ var (
+ 	errNotAPostCode = proto.Err(proto.BadRequest, "That isn't an Instagram post's code.")
+ 	errPostGone     = proto.Err(proto.NotFound,
+ 		"Instagram has no post of this link that this account can see; o opens it on instagram.com.")
++	errStoryGone = proto.Err(proto.NotFound,
++		"This story has expired or isn't available; o opens it on instagram.com.")
+ 	errPostEmpty = proto.Err(proto.NotFound,
+ 		"This post has nothing tuimeta can show; o opens it on instagram.com.")
+ 	errPostAnswer = proto.Err(proto.NetworkError,
+@@ -73,8 +76,12 @@ func mediaInfoPath(pk string) string { return "/api/v1/media/" + pk + "/info/" }
+ var _ backend.PostLoader = (*Instagram)(nil)
+ 
+ // LoadPost is the post a link's code names, as its page on instagram.com
+-// shows it. A link's username isn't needed.
+-func (b *Instagram) LoadPost(ctx context.Context, code, _ string, box backend.Box) (proto.Post, error) {
++// shows it. A link's username isn't needed. Story links pass "story-<pk>" or
++// "story-<pk>-<reel_id>".
++func (b *Instagram) LoadPost(ctx context.Context, code, username string, box backend.Box) (proto.Post, error) {
++	if mediaID, reelID, ok := parseStoryCode(code); ok {
++		return b.loadStory(ctx, mediaID, reelID, username, box)
++	}
+ 	pk, ok := shortcodePK(code)
+ 	if !ok {
+ 		return proto.Post{}, errNotAPostCode
+@@ -123,6 +130,138 @@ func (b *Instagram) LoadPost(ctx context.Context, code, _ string, box backend.Bo
+ 	return p, nil
+ }
+ 
++func isDigits(s string) bool {
++	if len(s) == 0 || len(s) > 24 {
++		return false
++	}
++	for i := 0; i < len(s); i++ {
++		if s[i] < '0' || s[i] > '9' {
++			return false
++		}
++	}
++	return true
++}
++
++func parseStoryCode(code string) (mediaID, reelID string, ok bool) {
++	rest, found := strings.CutPrefix(code, "story-")
++	if !found {
++		return "", "", false
++	}
++	if id, reel, hasReel := strings.Cut(rest, "-"); hasReel {
++		if isDigits(id) && isDigits(reel) {
++			return id, reel, true
++		}
++		return "", "", false
++	}
++	if isDigits(rest) {
++		return rest, "", true
++	}
++	return "", "", false
++}
++
++func storyURL(username, mediaID string) string {
++	if username != "" && backend.Username(username) {
++		return "https://www.instagram.com/stories/" + username + "/" + mediaID + "/"
++	}
++	return "https://www.instagram.com/stories/direct/" + mediaID + "/"
++}
++
++func findStoryItem(resp *responses.ReelInfoResponse, reelID, mediaID string) *responses.ReelItem {
++	if resp == nil {
++		return nil
++	}
++	match := func(items []*responses.ReelItem) *responses.ReelItem {
++		for _, item := range items {
++			if item == nil {
++				continue
++			}
++			pk := item.Pk.String()
++			if pk == "" {
++				pk, _, _ = strings.Cut(item.ID, "_")
++			}
++			if pk == mediaID {
++				return item
++			}
++		}
++		return nil
++	}
++	if reel, ok := resp.Reels[reelID]; ok {
++		if item := match(reel.Items); item != nil {
++			return item
++		}
++	}
++	for _, reel := range resp.ReelsMedia {
++		if item := match(reel.Items); item != nil {
++			return item
++		}
++	}
++	return nil
++}
++
++func (b *Instagram) loadStory(ctx context.Context, mediaID, reelID, username string, box backend.Box) (proto.Post, error) {
++	conn, err := b.waitReady(ctx)
++	if err != nil {
++		return proto.Post{}, err
++	}
++	b.mu.Lock()
++	epoch := b.epoch
++	b.mu.Unlock()
++	f := &b.feed
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	f.sync(epoch)
++	if err := f.wait(ctx); err != nil {
++		return proto.Post{}, err
++	}
++	refURL := storyURL(username, mediaID)
++	var m *feedMedia
++	if reelID != "" {
++		resp, reelErr := conn.cli.FetchReel(withQuietLog(ctx), []string{reelID}, mediaID)
++		f.last = time.Now()
++		if reelErr == nil {
++			if item := findStoryItem(resp, reelID, mediaID); item != nil {
++				if raw, err := json.Marshal(item); err == nil {
++					var parsed feedMedia
++					if json.Unmarshal(raw, &parsed) == nil {
++						m = &parsed
++					}
++				}
++			}
++		}
++	}
++	if m == nil {
++		body, err := conn.cli.MediaInfo(withQuietLog(ctx), mediaID, refURL)
++		f.last = time.Now()
++		if err == nil {
++			err = refused(body, errPost)
++		}
++		if err != nil {
++			err = postError(err, body)
++			if err == errPostGone {
++				return proto.Post{}, errStoryGone
++			}
++			warnFailed(ctx, "instagram: story failed", err)
++			return proto.Post{}, err
++		}
++		m, err = parseMediaInfo(body)
++		if err != nil {
++			hlog.Warn("instagram: story unreadable", hlog.Kind(err))
++			return proto.Post{}, errPostAnswer
++		}
++	}
++	if m == nil || mediaPK(m) != mediaID {
++		return proto.Post{}, errStoryGone
++	}
++	st := feedStats{}
++	p, ok := b.feedPostWithURL(f, m, box, &st, refURL)
++	st.log()
++	if !ok {
++		return proto.Post{}, errPostEmpty
++	}
++	hlog.Info("instagram: story loaded")
++	return p, nil
++}
++
+ // postError is why a post didn't come: the session's trouble or the
+ // service's first, and only then Instagram saying it has no such post.
+ func postError(err error, body []byte) error {
+diff --git a/helper/internal/instagram/post_test.go b/helper/internal/instagram/post_test.go
+index e36a63d..51c53ea 100644
+--- a/helper/internal/instagram/post_test.go
++++ b/helper/internal/instagram/post_test.go
+@@ -4,6 +4,7 @@ package instagram
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"net/url"
+@@ -12,6 +13,7 @@ import (
+ 	"time"
+ 
+ 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
++	"go.mau.fi/mautrix-meta/pkg/messagix/responses"
+ 
+ 	"github.com/erictran308/tuimeta/helper/internal/backend"
+ 	"github.com/erictran308/tuimeta/helper/internal/proto"
+@@ -173,3 +175,55 @@ func TestALinkedPostThatCantBeShownSaysWhy(t *testing.T) {
+ 		t.Error("asked Instagram while logged out")
+ 	}
+ }
++
++func TestStoryLoadsFromFetchReelOrMediaInfoAndReportsExpiry(t *testing.T) {
++	const pk = "3400000000000000099"
++	const reelID = "200200200"
++	itemJSON := fmt.Sprintf(`{"pk":%s,"id":"%s_1","media_type":1,"product_type":"story","user":%s,"image_versions2":{"candidates":[{"url":"%s/v/t51/story.jpg","width":720,"height":1280}]}}`, pk, pk, mayaFeed, cdn)
++	var item responses.ReelItem
++	if err := json.Unmarshal([]byte(itemJSON), &item); err != nil {
++		t.Fatal(err)
++	}
++	h := postHarness(t, nil)
++	h.api.fetchReel = func(reelIDs []string, mediaID string) (*responses.ReelInfoResponse, error) {
++		if len(reelIDs) != 1 || reelIDs[0] != reelID || mediaID != pk {
++			t.Fatalf("FetchReel(%v, %q)", reelIDs, mediaID)
++		}
++		return &responses.ReelInfoResponse{
++			Status: "ok",
++			Reels:  map[string]responses.ReelInfo{reelID: {Items: []*responses.ReelItem{&item}}},
++		}, nil
++	}
++	p, err := h.b.LoadPost(context.Background(), "story-"+pk+"-"+reelID, "maya.lens", backend.Box{})
++	if err != nil {
++		t.Fatalf("LoadPost story via FetchReel: %v", err)
++	}
++	if p.URL != "https://www.instagram.com/stories/maya.lens/"+pk+"/" || len(p.Media) != 1 || p.Media[0].FileID == 0 {
++		t.Fatalf("story post = %+v", p)
++	}
++	if len(mediaCalls(h)) != 0 {
++		t.Error("called MediaInfo even though FetchReel succeeded")
++	}
++
++	// Without reel_id, falls back to MediaInfo.
++	h2 := postHarness(t, func(gotPK string) ([]byte, error) {
++		if gotPK != pk {
++			t.Fatalf("MediaInfo(%q)", gotPK)
++		}
++		return mediaInfoJSON(itemJSON), nil
++	})
++	p2, err := h2.b.LoadPost(context.Background(), "story-"+pk, "maya.lens", backend.Box{})
++	if err != nil || len(p2.Media) != 1 {
++		t.Fatalf("LoadPost story via MediaInfo: %+v, %v", p2, err)
++	}
++
++	// Expired / unavailable story returns errStoryGone.
++	h3 := postHarness(t, func(string) ([]byte, error) {
++		return []byte(`{"message":"Media not found or unavailable","status":"fail"}`), fmt.Errorf("%w 400", httpclient.ErrUnexpectedError)
++	})
++	_, err = h3.b.LoadPost(context.Background(), "story-"+pk+"-"+reelID, "maya.lens", backend.Box{})
++	var pe *proto.Error
++	if !errors.As(err, &pe) || pe.Code != errStoryGone.Code || pe.Message != errStoryGone.Message {
++		t.Fatalf("expired story err = %v, want %v", err, errStoryGone)
++	}
++}
+diff --git a/helper/internal/instagram/stories.go b/helper/internal/instagram/stories.go
+new file mode 100644
+index 0000000..cc1791b
+--- /dev/null
++++ b/helper/internal/instagram/stories.go
+@@ -0,0 +1,307 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package instagram
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"net/url"
++	"strconv"
++	"strings"
++	"time"
++
++	"go.mau.fi/mautrix-meta/pkg/messagix/responses"
++
++	"github.com/erictran308/tuimeta/helper/internal/backend"
++	"github.com/erictran308/tuimeta/helper/internal/hlog"
++	"github.com/erictran308/tuimeta/helper/internal/proto"
++)
++
++const (
++	errStories      = "Couldn't load Instagram stories; try again."
++	errStorySeen    = "Couldn't mark this story as viewed."
++	errStoryLike    = "Couldn't update the story heart; try again."
++	errStoryReply   = "Couldn't send your story reply; try again."
++	maxStoryTray    = 60
++	maxStoryReplies = 2000
++)
++
++var _ backend.StoryClient = (*Instagram)(nil)
++
++type trayResponse struct {
++	Tray []struct {
++		ID              flexString `json:"id"`
++		ReelType        string     `json:"reel_type"`
++		LatestReelMedia flexInt    `json:"latest_reel_media"`
++		Seen            flexInt    `json:"seen"`
++		MediaCount      flexInt    `json:"media_count"`
++		User            struct {
++			Pk            flexString `json:"pk"`
++			Username      string     `json:"username"`
++			FullName      string     `json:"full_name"`
++			ProfilePicURL string     `json:"profile_pic_url"`
++		} `json:"user"`
++	} `json:"tray"`
++}
++
++func (b *Instagram) LoadStories(ctx context.Context) ([]proto.StoryTrayItem, error) {
++	conn, err := b.waitReady(ctx)
++	if err != nil {
++		return nil, err
++	}
++	b.mu.Lock()
++	epoch := b.epoch
++	b.mu.Unlock()
++	f := &b.feed
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	f.sync(epoch)
++	if err := f.wait(ctx); err != nil {
++		return nil, err
++	}
++	body, err := conn.cli.StoriesTray(withQuietLog(ctx))
++	f.last = time.Now()
++	if err == nil {
++		err = refused(body, errStories)
++	}
++	if err != nil {
++		err = feedError(err, body, errStories)
++		warnFailed(ctx, "instagram: stories tray failed", err)
++		return nil, err
++	}
++	var resp trayResponse
++	if err := json.Unmarshal(body, &resp); err != nil {
++		hlog.Warn("instagram: stories tray unreadable", hlog.Kind(err))
++		return nil, proto.Err(proto.NetworkError, errStories)
++	}
++	out := make([]proto.StoryTrayItem, 0, min(len(resp.Tray), maxStoryTray))
++	for _, entry := range resp.Tray {
++		if len(out) >= maxStoryTray {
++			break
++		}
++		if entry.ReelType != "" && entry.ReelType != "user_reel" {
++			continue
++		}
++		reelID := string(entry.ID)
++		userID := string(entry.User.Pk)
++		if userID == "" {
++			userID = reelID
++		}
++		username := runes(strings.TrimSpace(entry.User.Username), maxAuthor)
++		if reelID == "" || username == "" || entry.LatestReelMedia <= 0 {
++			continue
++		}
++		name := runes(strings.TrimSpace(entry.User.FullName), maxAuthor)
++		if name == "" {
++			name = username
++		}
++		latest := max(int64(entry.LatestReelMedia), 0)
++		seen := max(int64(entry.Seen), 0)
++		out = append(out, proto.StoryTrayItem{
++			ReelID:   reelID,
++			UserID:   userID,
++			Username: username,
++			Name:     name,
++			Photo:    b.feedFile(entry.User.ProfilePicURL, "avatar", proto.Photo, avatarSize, avatarSize),
++			Latest:   latest,
++			Seen:     seen,
++			Unseen:   latest > seen,
++			Count:    max(int(entry.MediaCount), 0),
++		})
++	}
++	return out, nil
++}
++
++func (b *Instagram) LoadStoryReel(ctx context.Context, reelID, username string, box backend.Box) (proto.StoryReel, error) {
++	conn, err := b.waitReady(ctx)
++	if err != nil {
++		return proto.StoryReel{}, err
++	}
++	b.mu.Lock()
++	epoch := b.epoch
++	b.mu.Unlock()
++	f := &b.feed
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	f.sync(epoch)
++	if err := f.wait(ctx); err != nil {
++		return proto.StoryReel{}, err
++	}
++	resp, err := conn.cli.FetchReel(withQuietLog(ctx), []string{reelID}, "")
++	f.last = time.Now()
++	if err != nil {
++		warnFailed(ctx, "instagram: story reel failed", err)
++		return proto.StoryReel{}, proto.Err(proto.NetworkError, errStories)
++	}
++	reel, ok := selectReel(resp, reelID)
++	if !ok || len(reel.Items) == 0 {
++		return proto.StoryReel{}, errStoryGone
++	}
++	ownerID := reelID
++	name := ""
++	if reel.User != nil {
++		if reel.User.Pk.String() != "" {
++			ownerID = reel.User.Pk.String()
++		}
++		if reel.User.Username != "" {
++			username = runes(strings.TrimSpace(reel.User.Username), maxAuthor)
++		}
++		name = runes(strings.TrimSpace(reel.User.FullName), maxAuthor)
++	}
++	if name == "" {
++		name = username
++	}
++	st := feedStats{}
++	items := make([]proto.StoryItem, 0, len(reel.Items))
++	for _, rawItem := range reel.Items {
++		if rawItem == nil {
++			continue
++		}
++		raw, err := json.Marshal(rawItem)
++		if err != nil {
++			continue
++		}
++		var fm feedMedia
++		if err := json.Unmarshal(raw, &fm); err != nil {
++			continue
++		}
++		md, ok := b.feedMediaOf(&fm, box, &st)
++		if !ok {
++			continue
++		}
++		mediaID := mediaPK(&fm)
++		if mediaID == "" {
++			mediaID = rawItem.Pk.String()
++		}
++		if mediaID == "" {
++			continue
++		}
++		takenAt := max(int64(fm.TakenAt), 0)
++		caption := ""
++		if fm.Caption != nil {
++			caption = runes(fm.Caption.Text, maxCaption)
++		}
++		items = append(items, proto.StoryItem{
++			MediaID:  mediaID,
++			TakenAt:  takenAt,
++			URL:      storyURL(username, mediaID),
++			Media:    md,
++			Caption:  caption,
++			CanReply: rawItem.CanReply,
++			Seen:     reel.Seen > 0 && takenAt > 0 && takenAt <= int64(reel.Seen),
++		})
++	}
++	st.log()
++	if len(items) == 0 {
++		return proto.StoryReel{}, errStoryGone
++	}
++	return proto.StoryReel{
++		ReelID:   reelID,
++		OwnerID:  ownerID,
++		Username: username,
++		Name:     name,
++		Items:    items,
++	}, nil
++}
++
++func selectReel(resp *responses.ReelInfoResponse, reelID string) (responses.ReelInfo, bool) {
++	if resp == nil {
++		return responses.ReelInfo{}, false
++	}
++	if reel, ok := resp.Reels[reelID]; ok {
++		return reel, true
++	}
++	for _, reel := range resp.ReelsMedia {
++		if fmt.Sprint(reel.ID) == reelID || reel.StrongID == reelID {
++			return reel, true
++		}
++	}
++	if len(resp.ReelsMedia) > 0 {
++		return resp.ReelsMedia[0], true
++	}
++	for _, reel := range resp.Reels {
++		return reel, true
++	}
++	return responses.ReelInfo{}, false
++}
++
++func (b *Instagram) MarkStorySeen(ctx context.Context, reelID, ownerID, mediaID, username string, takenAt int64) error {
++	conn, err := b.waitReady(ctx)
++	if err != nil {
++		return err
++	}
++	now := time.Now().Unix()
++	if takenAt <= 0 {
++		takenAt = now
++	}
++	form := url.Values{
++		"reelMediaId":      {mediaID},
++		"reelMediaOwnerId": {ownerID},
++		"reelId":           {reelID},
++		"reelMediaTakenAt": {strconv.FormatInt(takenAt, 10)},
++		"viewSeenAt":       {strconv.FormatInt(now, 10)},
++	}
++	body, err := conn.cli.MarkStorySeen(withQuietLog(ctx), form, storyURL(username, mediaID))
++	if err == nil {
++		err = refused(body, errStorySeen)
++	}
++	if err != nil {
++		return feedError(err, body, errStorySeen)
++	}
++	return nil
++}
++
++func (b *Instagram) LikeStory(ctx context.Context, mediaID, username string, liked bool) error {
++	conn, err := b.waitReady(ctx)
++	if err != nil {
++		return err
++	}
++	body, err := conn.cli.LikeStory(withQuietLog(ctx), liked, mediaID, storyURL(username, mediaID))
++	if err == nil {
++		err = refused(body, errStoryLike)
++	}
++	if err != nil {
++		return feedError(err, body, errStoryLike)
++	}
++	return nil
++}
++
++func (b *Instagram) ReplyStory(ctx context.Context, reelID, ownerID, mediaID, username, text string) error {
++	conn, err := b.waitReady(ctx)
++	if err != nil {
++		return err
++	}
++	text = runes(strings.TrimSpace(text), maxStoryReplies)
++	if text == "" {
++		return proto.Err(proto.BadRequest, "Reply text is empty.")
++	}
++	nonce := storyNonce()
++	form := url.Values{
++		"recipient_users": {"[[" + ownerID + "]]"},
++		"media_id":        {mediaID},
++		"reel_id":         {reelID},
++		"text":            {text},
++		"entry":           {"reel"},
++		"client_context":  {nonce},
++		"mutation_token":  {nonce},
++	}
++	body, err := conn.cli.ReplyStory(withQuietLog(ctx), form, storyURL(username, mediaID))
++	if err == nil {
++		err = refused(body, errStoryReply)
++	}
++	if err != nil {
++		return feedError(err, body, errStoryReply)
++	}
++	return nil
++}
++
++func storyNonce() string {
++	var buf [12]byte
++	if _, err := rand.Read(buf[:]); err == nil {
++		return hex.EncodeToString(buf[:])
++	}
++	return strconv.FormatInt(time.Now().UnixNano(), 10)
++}
+diff --git a/helper/internal/instagram/stories_test.go b/helper/internal/instagram/stories_test.go
+new file mode 100644
+index 0000000..5340fb5
+--- /dev/null
++++ b/helper/internal/instagram/stories_test.go
+@@ -0,0 +1,103 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package instagram
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"net/url"
++	"testing"
++
++	"go.mau.fi/mautrix-meta/pkg/messagix/responses"
++
++	"github.com/erictran308/tuimeta/helper/internal/backend"
++)
++
++func TestStoriesTrayReelSeenLikeAndReply(t *testing.T) {
++	const reelID = "200200200"
++	const mediaID = "3400000000000000099"
++	h := postHarness(t, nil)
++	h.api.storiesTray = func() ([]byte, error) {
++		return []byte(fmt.Sprintf(`{
++			"status": "ok",
++			"tray": [
++				{"id": %q, "reel_type": "user_reel", "latest_reel_media": 1700000200, "seen": 1700000100, "media_count": 2,
++				 "user": {"pk": %q, "username": "maya.lens", "full_name": "Maya Lin", "profile_pic_url": "%s/v/a.jpg"}},
++				{"id": "999", "reel_type": "ad_reel", "latest_reel_media": 1700000300, "seen": 0, "media_count": 1,
++				 "user": {"pk": "999", "username": "ad.skip"}}
++			]
++		}`, reelID, reelID, cdn)), nil
++	}
++	tray, err := h.b.LoadStories(context.Background())
++	if err != nil {
++		t.Fatalf("LoadStories: %v", err)
++	}
++	if len(tray) != 1 || tray[0].Username != "maya.lens" || !tray[0].Unseen || tray[0].Count != 2 {
++		t.Fatalf("tray = %+v", tray)
++	}
++
++	itemJSON := fmt.Sprintf(`{"pk":%s,"id":"%s_1","media_type":1,"product_type":"story","taken_at":1700000200,"can_reply":true,"user":%s,"image_versions2":{"candidates":[{"url":"%s/v/t51/story.jpg","width":720,"height":1280}]}}`, mediaID, mediaID, mayaFeed, cdn)
++	var item responses.ReelItem
++	if err := json.Unmarshal([]byte(itemJSON), &item); err != nil {
++		t.Fatal(err)
++	}
++	h.api.fetchReel = func(reelIDs []string, gotMedia string) (*responses.ReelInfoResponse, error) {
++		if len(reelIDs) != 1 || reelIDs[0] != reelID || gotMedia != "" {
++			t.Fatalf("FetchReel(%v, %q)", reelIDs, gotMedia)
++		}
++		return &responses.ReelInfoResponse{
++			Status: "ok",
++			Reels: map[string]responses.ReelInfo{
++				reelID: {
++					ID:    reelID,
++					Seen:  1700000100,
++					User:  &responses.User{Pk: json.Number(reelID), Username: "maya.lens", FullName: "Maya Lin"},
++					Items: []*responses.ReelItem{&item},
++				},
++			},
++		}, nil
++	}
++	reel, err := h.b.LoadStoryReel(context.Background(), reelID, "maya.lens", backend.Box{})
++	if err != nil {
++		t.Fatalf("LoadStoryReel: %v", err)
++	}
++	if len(reel.Items) != 1 || reel.Items[0].MediaID != mediaID || !reel.Items[0].CanReply || reel.Items[0].Seen {
++		t.Fatalf("reel = %+v", reel)
++	}
++
++	var seenForm, replyForm url.Values
++	var likedMedia string
++	var likedVal bool
++	h.api.markStorySeen = func(form url.Values, _ string) ([]byte, error) {
++		seenForm = form
++		return []byte(`{"status":"ok"}`), nil
++	}
++	h.api.likeStory = func(liked bool, id, _ string) ([]byte, error) {
++		likedVal, likedMedia = liked, id
++		return []byte(`{"status":"ok"}`), nil
++	}
++	h.api.replyStory = func(form url.Values, _ string) ([]byte, error) {
++		replyForm = form
++		return []byte(`{"status":"ok"}`), nil
++	}
++
++	if err := h.b.MarkStorySeen(context.Background(), reelID, reelID, mediaID, "maya.lens", 1700000200); err != nil {
++		t.Fatalf("MarkStorySeen: %v", err)
++	}
++	if seenForm.Get("reelMediaId") != mediaID || seenForm.Get("reelMediaOwnerId") != reelID || seenForm.Get("reelId") != reelID {
++		t.Fatalf("seenForm = %v", seenForm)
++	}
++	if err := h.b.LikeStory(context.Background(), mediaID, "maya.lens", true); err != nil {
++		t.Fatalf("LikeStory: %v", err)
++	}
++	if !likedVal || likedMedia != mediaID {
++		t.Fatalf("liked = %v, %q", likedVal, likedMedia)
++	}
++	if err := h.b.ReplyStory(context.Background(), reelID, reelID, mediaID, "maya.lens", "Great shot!"); err != nil {
++		t.Fatalf("ReplyStory: %v", err)
++	}
++	if replyForm.Get("media_id") != mediaID || replyForm.Get("text") != "Great shot!" || replyForm.Get("recipient_users") != "[["+reelID+"]]" {
++		t.Fatalf("replyForm = %v", replyForm)
++	}
++}
+diff --git a/helper/internal/proto/proto.go b/helper/internal/proto/proto.go
+index 3af3944..3987d84 100644
+--- a/helper/internal/proto/proto.go
++++ b/helper/internal/proto/proto.go
+@@ -300,6 +300,40 @@ type FeedAuthor struct {
+ 	Photo    *Image `json:"photo,omitempty"`
+ }
+ 
++// StoryTrayItem is one person's entry in the Instagram stories tray.
++type StoryTrayItem struct {
++	ReelID   string `json:"reel_id"`
++	UserID   string `json:"user_id"`
++	Username string `json:"username"`
++	Name     string `json:"name"`
++	Photo    *Image `json:"photo,omitempty"`
++	Latest   int64  `json:"latest"`
++	Seen     int64  `json:"seen"`
++	Unseen   bool   `json:"unseen"`
++	Count    int    `json:"count"`
++}
++
++// StoryItem is one photo or video slide inside a user's story reel.
++type StoryItem struct {
++	MediaID  string `json:"media_id"`
++	TakenAt  int64  `json:"taken_at"`
++	URL      string `json:"url"`
++	Media    Media  `json:"media"`
++	Caption  string `json:"caption,omitempty"`
++	CanReply bool   `json:"can_reply"`
++	Liked    bool   `json:"liked,omitempty"`
++	Seen     bool   `json:"seen,omitempty"`
++}
++
++// StoryReel is all active story slides for one user.
++type StoryReel struct {
++	ReelID   string      `json:"reel_id"`
++	OwnerID  string      `json:"owner_id"`
++	Username string      `json:"username"`
++	Name     string      `json:"name"`
++	Items    []StoryItem `json:"items"`
++}
++
+ // MaxCount is the largest like or comment count written: JSON numbers past
+ // 2^53 lose their last digits in readers that take them as doubles.
+ const MaxCount = 1 << 53
+diff --git a/helper/internal/server/feed.go b/helper/internal/server/feed.go
+index 0e78b31..78ffbac 100644
+--- a/helper/internal/server/feed.go
++++ b/helper/internal/server/feed.go
+@@ -265,6 +265,167 @@ func (s *Server) loadPost(c *call) (any, error) {
+ 	return map[string]any{"post": post}, nil
+ }
+ 
++func isNumericID(s string) bool {
++	if s == "" || len(s) > 24 {
++		return false
++	}
++	for i := 0; i < len(s); i++ {
++		if s[i] < '0' || s[i] > '9' {
++			return false
++		}
++	}
++	return true
++}
++
++func (s *Server) storyClient(network string) (backend.StoryClient, error) {
++	n, b, err := s.network(network)
++	if err != nil {
++		return nil, err
++	}
++	sc, ok := b.(backend.StoryClient)
++	if !ok {
++		return nil, proto.Err(proto.Unsupported, n.Title()+" has no stories in tuimeta.")
++	}
++	if err := s.ready(n); err != nil {
++		return nil, err
++	}
++	return sc, nil
++}
++
++func (s *Server) loadStories(c *call) (any, error) {
++	p, err := decode[struct {
++		Network string `json:"network"`
++	}](c.params)
++	if err != nil {
++		return nil, err
++	}
++	sc, err := s.storyClient(p.Network)
++	if err != nil {
++		return nil, err
++	}
++	stories, err := sc.LoadStories(c.ctx)
++	if err != nil {
++		return nil, err
++	}
++	if stories == nil {
++		stories = []proto.StoryTrayItem{}
++	}
++	return map[string]any{"stories": stories}, nil
++}
++
++func (s *Server) loadStoryReel(c *call) (any, error) {
++	p, err := decode[struct {
++		Network  string `json:"network"`
++		ReelID   string `json:"reel_id"`
++		Username string `json:"username"`
++		Width    int    `json:"width"`
++		Height   int    `json:"height"`
++	}](c.params)
++	if err != nil {
++		return nil, err
++	}
++	if !isNumericID(p.ReelID) {
++		return nil, proto.Err(proto.BadRequest, "reel_id must be numeric.")
++	}
++	if p.Username != "" && !backend.Username(p.Username) {
++		return nil, proto.Err(proto.BadRequest, "username isn't a username.")
++	}
++	sc, err := s.storyClient(p.Network)
++	if err != nil {
++		return nil, err
++	}
++	reel, err := sc.LoadStoryReel(c.ctx, p.ReelID, p.Username, feedBox(p.Width, p.Height))
++	if err != nil {
++		return nil, err
++	}
++	return map[string]any{"reel": reel}, nil
++}
++
++func (s *Server) markStorySeen(c *call) (any, error) {
++	p, err := decode[struct {
++		Network  string `json:"network"`
++		ReelID   string `json:"reel_id"`
++		OwnerID  string `json:"owner_id"`
++		MediaID  string `json:"media_id"`
++		Username string `json:"username"`
++		TakenAt  int64  `json:"taken_at"`
++	}](c.params)
++	if err != nil {
++		return nil, err
++	}
++	if !isNumericID(p.ReelID) || !isNumericID(p.OwnerID) || !isNumericID(p.MediaID) {
++		return nil, proto.Err(proto.BadRequest, "story IDs must be numeric.")
++	}
++	if p.Username != "" && !backend.Username(p.Username) {
++		return nil, proto.Err(proto.BadRequest, "username isn't a username.")
++	}
++	sc, err := s.storyClient(p.Network)
++	if err != nil {
++		return nil, err
++	}
++	if err := sc.MarkStorySeen(c.ctx, p.ReelID, p.OwnerID, p.MediaID, p.Username, p.TakenAt); err != nil {
++		return nil, err
++	}
++	return map[string]any{}, nil
++}
++
++func (s *Server) likeStory(c *call) (any, error) {
++	p, err := decode[struct {
++		Network  string `json:"network"`
++		MediaID  string `json:"media_id"`
++		Username string `json:"username"`
++		Liked    bool   `json:"liked"`
++	}](c.params)
++	if err != nil {
++		return nil, err
++	}
++	if !isNumericID(p.MediaID) {
++		return nil, proto.Err(proto.BadRequest, "media_id must be numeric.")
++	}
++	if p.Username != "" && !backend.Username(p.Username) {
++		return nil, proto.Err(proto.BadRequest, "username isn't a username.")
++	}
++	sc, err := s.storyClient(p.Network)
++	if err != nil {
++		return nil, err
++	}
++	if err := sc.LikeStory(c.ctx, p.MediaID, p.Username, p.Liked); err != nil {
++		return nil, err
++	}
++	return map[string]any{"liked": p.Liked}, nil
++}
++
++func (s *Server) replyStory(c *call) (any, error) {
++	p, err := decode[struct {
++		Network  string `json:"network"`
++		ReelID   string `json:"reel_id"`
++		OwnerID  string `json:"owner_id"`
++		MediaID  string `json:"media_id"`
++		Username string `json:"username"`
++		Text     string `json:"text"`
++	}](c.params)
++	if err != nil {
++		return nil, err
++	}
++	if !isNumericID(p.ReelID) || !isNumericID(p.OwnerID) || !isNumericID(p.MediaID) {
++		return nil, proto.Err(proto.BadRequest, "story IDs must be numeric.")
++	}
++	if p.Username != "" && !backend.Username(p.Username) {
++		return nil, proto.Err(proto.BadRequest, "username isn't a username.")
++	}
++	if len(p.Text) == 0 || len(p.Text) > MaxText {
++		return nil, proto.Err(proto.BadRequest, "reply text is empty or too long.")
++	}
++	sc, err := s.storyClient(p.Network)
++	if err != nil {
++		return nil, err
++	}
++	if err := sc.ReplyStory(c.ctx, p.ReelID, p.OwnerID, p.MediaID, p.Username, p.Text); err != nil {
++		return nil, err
++	}
++	return map[string]any{}, nil
++}
++
+ // notePosts keeps which network gave the posts, so load_comments, which
+ // names only a post, goes to it; a post it didn't give is not_found.
+ func (s *Server) notePosts(n proto.Network, posts []proto.Post) {
+diff --git a/helper/internal/server/handlers.go b/helper/internal/server/handlers.go
+index 594a67e..be8c91d 100644
+--- a/helper/internal/server/handlers.go
++++ b/helper/internal/server/handlers.go
+@@ -45,6 +45,11 @@ func init() {
+ 		"load_feed":       (*Server).loadFeed,
+ 		"load_comments":   (*Server).loadComments,
+ 		"load_post":       (*Server).loadPost,
++		"load_stories":    (*Server).loadStories,
++		"load_story_reel": (*Server).loadStoryReel,
++		"mark_story_seen": (*Server).markStorySeen,
++		"like_story":      (*Server).likeStory,
++		"reply_story":     (*Server).replyStory,
+ 		"cancel":          (*Server).cancelCall,
+ 	}
+ }
