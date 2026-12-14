@@ -31,8 +31,10 @@ use crate::{
 pub const CARD_ROWS: u16 = 8;
 pub const CARD_COLUMNS: u16 = 18;
 const CACHE_SIZE: usize = 24;
+const AVATAR_CACHE_SIZE: usize = 128;
 const FAILED_LIMIT: usize = 96;
 const FILE_LIMIT: u64 = 20 * 1024 * 1024;
+const AVATAR_EDGE: u32 = 96;
 const PREVIEW_EDGE: u32 = 512;
 const FULLSCREEN_EDGE: u32 = 1280;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(45);
@@ -100,10 +102,17 @@ struct Preview {
     large: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageKind {
+    Avatar,
+    Preview,
+    Fullscreen,
+}
+
 #[derive(Clone, Copy)]
 struct ImageRequest {
     id: i32,
-    large: bool,
+    kind: ImageKind,
 }
 
 struct Download {
@@ -119,6 +128,7 @@ pub struct Photos {
     avatars: Vec<i32>,
     fullscreen: Option<i32>,
     previews: HashMap<i32, Preview>,
+    avatar_cache: HashMap<i32, Preview>,
     drafts: HashMap<String, SlicedProtocol>,
     failed: HashSet<i32>,
     download: Option<Download>,
@@ -135,6 +145,7 @@ impl Photos {
             avatars: Vec::new(),
             fullscreen: None,
             previews: HashMap::new(),
+            avatar_cache: HashMap::new(),
             drafts: HashMap::new(),
             failed: HashSet::new(),
             download: None,
@@ -304,7 +315,11 @@ impl Photos {
 
     pub fn reset_protocols(&mut self) {
         self.drafts.clear();
-        for preview in self.previews.values_mut() {
+        for preview in self
+            .previews
+            .values_mut()
+            .chain(self.avatar_cache.values_mut())
+        {
             preview.protocol = None;
         }
     }
@@ -406,12 +421,18 @@ impl Photos {
         size: Size,
         placement: ImagePlacement,
     ) -> bool {
-        if matches!(placement, ImagePlacement::Avatar) {
+        let is_avatar = matches!(placement, ImagePlacement::Avatar);
+        if is_avatar {
             self.avatars.push(id);
         } else {
             self.visible.push(id);
         }
-        let (Some(picker), Some(preview)) = (&self.picker, self.previews.get_mut(&id)) else {
+        let cache = if is_avatar {
+            &mut self.avatar_cache
+        } else {
+            &mut self.previews
+        };
+        let (Some(picker), Some(preview)) = (&self.picker, cache.get_mut(&id)) else {
             return false;
         };
         preview.drawn = self.clock;
@@ -477,22 +498,23 @@ impl Photos {
     pub async fn request_visible(&mut self, helper: &mut Helper) -> std::io::Result<()> {
         if self.download.is_none()
             && self.decoding.is_none()
-            && let Some(image) = self
-                .wanted()
-                .into_iter()
-                .map(|id| ImageRequest {
-                    id,
-                    large: self.fullscreen == Some(id),
-                })
-                .find(|image| {
-                    !self.failed.contains(&image.id)
-                        && self
+            && let Some(image) = self.wanted_requests().into_iter().find(|image| {
+                !self.failed.contains(&image.id)
+                    && match image.kind {
+                        ImageKind::Avatar => !self.avatar_cache.contains_key(&image.id),
+                        ImageKind::Preview => !self.previews.contains_key(&image.id),
+                        ImageKind::Fullscreen => self
                             .previews
                             .get(&image.id)
-                            .is_none_or(|preview| image.large && !preview.large)
-                })
+                            .is_none_or(|preview| !preview.large),
+                    }
+            })
         {
-            let priority = if image.large { "high" } else { "low" };
+            let priority = if image.kind == ImageKind::Fullscreen {
+                "high"
+            } else {
+                "low"
+            };
             let request = helper
                 .request(
                     "download",
@@ -536,10 +558,10 @@ impl Photos {
         {
             let image = self.download.take().expect("matched image download").image;
             let root = self.root.clone();
-            let edge = if image.large {
-                FULLSCREEN_EDGE
-            } else {
-                PREVIEW_EDGE
+            let edge = match image.kind {
+                ImageKind::Avatar => AVATAR_EDGE,
+                ImageKind::Preview => PREVIEW_EDGE,
+                ImageKind::Fullscreen => FULLSCREEN_EDGE,
             };
             self.decoding = Some((
                 image,
@@ -566,9 +588,10 @@ impl Photos {
             return future::pending().await;
         };
         let image = task.await.ok().flatten();
-        let ImageRequest { id, large } = *request;
+        let ImageRequest { id, kind } = *request;
         self.decoding = None;
         if let Some(image) = image {
+            let large = kind == ImageKind::Fullscreen;
             if large {
                 for preview in self.previews.values_mut().filter(|preview| preview.large) {
                     preview.image = preview.image.thumbnail(PREVIEW_EDGE, PREVIEW_EDGE);
@@ -576,19 +599,25 @@ impl Photos {
                     preview.large = false;
                 }
             }
-            if self.previews.len() >= CACHE_SIZE && !self.previews.contains_key(&id) {
-                let wanted = self.wanted();
-                let Some((&oldest, _)) = self
-                    .previews
+            let (cache, limit, keep): (&mut HashMap<i32, Preview>, usize, Vec<i32>) =
+                if kind == ImageKind::Avatar {
+                    let keep = self.wanted_avatars();
+                    (&mut self.avatar_cache, AVATAR_CACHE_SIZE, keep)
+                } else {
+                    let keep = self.wanted_previews();
+                    (&mut self.previews, CACHE_SIZE, keep)
+                };
+            if cache.len() >= limit && !cache.contains_key(&id) {
+                let Some((&oldest, _)) = cache
                     .iter()
-                    .filter(|(id, _)| !wanted.contains(id))
+                    .filter(|(id, _)| !keep.contains(id))
                     .min_by_key(|(_, preview)| preview.drawn)
                 else {
                     return;
                 };
-                self.previews.remove(&oldest);
+                cache.remove(&oldest);
             }
-            self.previews.insert(
+            cache.insert(
                 id,
                 Preview {
                     image,
@@ -610,16 +639,51 @@ impl Photos {
         self.failed.insert(id);
     }
 
-    fn wanted(&self) -> Vec<i32> {
+    fn wanted_previews(&self) -> Vec<i32> {
         let mut seen = HashSet::new();
         self.visible
             .iter()
             .rev()
-            .chain(&self.avatars)
             .copied()
             .filter(|id| seen.insert(*id))
             .take(CACHE_SIZE)
             .collect()
+    }
+
+    fn wanted_avatars(&self) -> Vec<i32> {
+        let mut seen = HashSet::new();
+        self.avatars
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .take(AVATAR_CACHE_SIZE)
+            .collect()
+    }
+
+    fn wanted_requests(&self) -> Vec<ImageRequest> {
+        let mut requests: Vec<_> = self
+            .wanted_previews()
+            .into_iter()
+            .map(|id| ImageRequest {
+                id,
+                kind: if self.fullscreen == Some(id) {
+                    ImageKind::Fullscreen
+                } else {
+                    ImageKind::Preview
+                },
+            })
+            .collect();
+        requests.extend(self.wanted_avatars().into_iter().map(|id| ImageRequest {
+            id,
+            kind: ImageKind::Avatar,
+        }));
+        requests
+    }
+
+    fn wanted(&self) -> Vec<i32> {
+        let mut ids = self.wanted_previews();
+        ids.extend(self.wanted_avatars());
+        ids
     }
 }
 
