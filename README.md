@@ -152,6 +152,7 @@ If a message fails to send, the draft remains in the composer so you can edit or
 
 From the composer, press `↑` to highlight messages in the timeline (`↑`/`↓` to move, `Enter` to open the action menu, `Esc` to back out):
 
+- **Jump to reply** — On a message replying to another message, choose **Jump to reply** (or press `g` while highlighted, or click the `↪` quote line) to jump directly to the original message.
 - **Reply** — Returns to the composer with a quote (`Ctrl+R` clears the quote while keeping your draft).
 - **React** — Pick an emoji with `←`/`→` and press `Enter`, choose **Custom…** to type or paste an emoji, or **Remove** to clear your reaction. While a message is highlighted, keys `1`–`9` apply your configured quick reactions.
 - **Delete** — Unsend your own deletable messages (asks for confirmation).

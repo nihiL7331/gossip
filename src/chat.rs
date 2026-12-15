@@ -57,6 +57,7 @@ use crate::{
 
 const BROWSE_CONTROLS: &str =
     "↑/↓ Chats   n/N Unread   b Sidebar   s Stories   Enter Write   t Settings   q Quit";
+const MAX_JUMP_PAGES: u8 = 10;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -164,6 +165,7 @@ impl HistoryRestore {
 
 enum TimelineRow {
     Text(Line<'static>),
+    ReplyQuote(Line<'static>, i64),
     Bubble(BubbleRow),
     Receipt(Line<'static>),
     Image {
@@ -185,10 +187,12 @@ struct BubbleRow {
 impl TimelineRow {
     fn hitbox(&self, area: Rect, row: u16, outgoing: bool) -> Rect {
         let (width, align) = match self {
-            Self::Text(line) | Self::Bubble(BubbleRow { line, .. }) => (
-                line.width().min(usize::from(area.width)) as u16,
-                line.alignment.unwrap_or_default(),
-            ),
+            Self::Text(line) | Self::ReplyQuote(line, _) | Self::Bubble(BubbleRow { line, .. }) => {
+                (
+                    line.width().min(usize::from(area.width)) as u16,
+                    line.alignment.unwrap_or_default(),
+                )
+            }
             Self::Receipt(_) => return Rect::default(),
             Self::Image { .. } | Self::SharedPreview { .. } => (
                 area.width.min(photos::CARD_COLUMNS),
@@ -226,6 +230,7 @@ enum MessageAction {
     OpenImage,
     OpenInstagram,
     OpenLink(usize),
+    JumpToReply,
     Reply,
     React,
     Delete,
@@ -234,16 +239,26 @@ enum MessageAction {
     ConfirmDelete,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JumpTarget {
+    target: i64,
+    older: bool,
+    remaining_pages: u8,
+}
+
 struct MessageFocus {
     id: i64,
     action: Option<MessageAction>,
     moving_older: Option<bool>,
+    jumping_to: Option<JumpTarget>,
+    feedback: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
     Room(i64),
     Message(i64),
+    ReplyTarget(i64, i64),
     Link(i64, usize),
     Compose,
     Action(usize),
@@ -781,6 +796,11 @@ impl Chat {
                     self.open_message_link(id, index, shared_media).await;
                     return Ok(MouseUpdate::Redraw);
                 }
+                Some(Hit::ReplyTarget(source, target)) => {
+                    self.editing = true;
+                    self.jump_to_message(source, target);
+                    return Ok(MouseUpdate::Redraw);
+                }
                 Some(Hit::Action(index)) => {
                     if let Some(focus) = &self.message_focus {
                         let action = if matches!(focus.action, Some(MessageAction::PickReaction(_)))
@@ -875,6 +895,8 @@ impl Chat {
             id,
             action: None,
             moving_older: None,
+            jumping_to: None,
+            feedback: None,
         });
     }
 
@@ -905,7 +927,7 @@ impl Chat {
         let Some(focus) = &self.message_focus else {
             return;
         };
-        if focus.moving_older.is_some() {
+        if focus.moving_older.is_some() || focus.jumping_to.is_some() {
             return;
         }
         if let Some(id) = self.adjacent_message(focus.id, older) {
@@ -916,6 +938,7 @@ impl Chat {
         {
             if let Some(focus) = &mut self.message_focus {
                 focus.moving_older = Some(older);
+                focus.feedback = None;
             }
         } else if !older {
             self.clear_message_focus();
@@ -933,13 +956,14 @@ impl Chat {
         };
         let id = focus.id;
         let action = focus.action;
-        let waiting_for_page = focus.moving_older.is_some();
+        let waiting_for_page = focus.moving_older.is_some() || focus.jumping_to.is_some();
+        let jumping = focus.jumping_to.is_some();
         let pressed = key.kind == KeyEventKind::Press;
         let can_delete = self.can_delete(id);
         let can_react = self.can_react(id);
         match (action, key.code) {
             (None | Some(MessageAction::PickReaction(_)), KeyCode::Char(digit @ '1'..='9'))
-                if pressed && can_react && key.modifiers.is_empty() =>
+                if pressed && can_react && !waiting_for_page && key.modifiers.is_empty() =>
             {
                 let slot = (digit as usize) - ('1' as usize);
                 if let Some(emoji) = self.appearance.reactions.get(slot).cloned() {
@@ -948,9 +972,25 @@ impl Chat {
             }
             (None, KeyCode::Up | KeyCode::Char('k')) => self.move_message(true),
             (None, KeyCode::Down | KeyCode::Char('j')) => self.move_message(false),
+            (None, KeyCode::Char('g'))
+                if pressed && !waiting_for_page && key.modifiers.is_empty() =>
+            {
+                if let Some(target) = self.reply_target(id) {
+                    self.jump_to_message(id, target);
+                }
+            }
             (None, KeyCode::Enter) if pressed && !waiting_for_page => {
                 let first = self.message_actions(id)[0];
                 self.set_message_action(Some(first))
+            }
+            (None, KeyCode::Esc) if jumping => {
+                if self.history.messages.contains_key(&id) {
+                    if let Some(focus) = &mut self.message_focus {
+                        focus.jumping_to = None;
+                    }
+                } else {
+                    self.clear_message_focus();
+                }
             }
             (None, KeyCode::Esc) => self.clear_message_focus(),
             (None, KeyCode::Left) if key.modifiers.is_empty() => {
@@ -1013,6 +1053,7 @@ impl Chat {
                     | MessageAction::OpenImage
                     | MessageAction::OpenInstagram
                     | MessageAction::OpenLink(_)
+                    | MessageAction::JumpToReply
                     | MessageAction::Reply
                     | MessageAction::React
                     | MessageAction::Delete),
@@ -1090,6 +1131,11 @@ impl Chat {
                 }
                 self.set_message_action(None);
             }
+            (Some(MessageAction::JumpToReply), KeyCode::Enter) if pressed => {
+                if let Some(target) = self.reply_target(id) {
+                    self.jump_to_message(id, target);
+                }
+            }
             (Some(MessageAction::Reply), KeyCode::Enter) if pressed => self.reply_to_message(id),
             (Some(MessageAction::React), KeyCode::Enter) if pressed && can_react => {
                 let current = self.own_reaction(id).and_then(|own| {
@@ -1135,7 +1181,50 @@ impl Chat {
     fn set_message_action(&mut self, action: Option<MessageAction>) {
         if let Some(focus) = &mut self.message_focus {
             focus.action = action;
+            focus.feedback = None;
         }
+    }
+
+    fn reply_target(&self, id: i64) -> Option<i64> {
+        self.history
+            .messages
+            .get(&id)?
+            .reply_to
+            .as_ref()?
+            .message_id
+            .filter(|&target| target > 0 && target != id)
+    }
+
+    fn jump_to_message(&mut self, source: i64, target: i64) {
+        if self.history.messages.get(&target).is_some_and(selectable) {
+            self.focus_message(target);
+            return;
+        }
+        let first = self.history.messages.first_key_value().map(|(&id, _)| id);
+        let last = self.history.messages.last_key_value().map(|(&id, _)| id);
+        if first.is_some_and(|first| target >= first) && last.is_some_and(|last| target <= last) {
+            self.message_focus = Some(MessageFocus {
+                id: source,
+                action: None,
+                moving_older: None,
+                jumping_to: None,
+                feedback: Some("Replied message is not available".into()),
+            });
+            return;
+        }
+        let older = first.is_none_or(|first| target < first);
+        let can_page = self.history_request.is_some() || self.history.request_more(older, false);
+        self.message_focus = Some(MessageFocus {
+            id: source,
+            action: None,
+            moving_older: None,
+            jumping_to: can_page.then_some(JumpTarget {
+                target,
+                older,
+                remaining_pages: MAX_JUMP_PAGES,
+            }),
+            feedback: (!can_page).then(|| "Replied message is not available".into()),
+        });
     }
 
     fn can_delete(&self, id: i64) -> bool {
@@ -1189,6 +1278,9 @@ impl Chat {
                             .then_some(MessageAction::OpenLink(index))
                     }),
             );
+        }
+        if self.reply_target(id).is_some() {
+            actions.push(MessageAction::JumpToReply);
         }
         actions.push(MessageAction::Reply);
         if self.can_react(id) {
@@ -1507,6 +1599,60 @@ impl Chat {
                 self.focus_message(next);
             }
         }
+        if let Some(mut focus) = self.message_focus.take() {
+            if let Some(mut jump) = focus.jumping_to.take() {
+                if self
+                    .history
+                    .messages
+                    .get(&jump.target)
+                    .is_some_and(selectable)
+                {
+                    self.focus_message(jump.target);
+                } else {
+                    let first = self.history.messages.first_key_value().map(|(&id, _)| id);
+                    let last = self.history.messages.last_key_value().map(|(&id, _)| id);
+                    let passed = (jump.older && first.is_some_and(|id| id <= jump.target))
+                        || (!jump.older && last.is_some_and(|id| id >= jump.target));
+                    if self.history.error.is_none()
+                        && !passed
+                        && jump.remaining_pages > 0
+                        && self.history.request_more(jump.older, false)
+                    {
+                        jump.remaining_pages -= 1;
+                        focus.jumping_to = Some(jump);
+                        self.message_focus = Some(focus);
+                    } else {
+                        let feedback = if self.history.error.is_some() {
+                            None
+                        } else if jump.remaining_pages == 0 && !passed {
+                            Some("Replied message is too far back in history".to_owned())
+                        } else {
+                            Some("Replied message is not available".to_owned())
+                        };
+                        if self.history.messages.contains_key(&focus.id) {
+                            focus.feedback = feedback;
+                            self.message_focus = Some(focus);
+                        } else if let Some(fallback) = self
+                            .history
+                            .messages
+                            .values()
+                            .rev()
+                            .find(|message| selectable(message))
+                            .map(|message| message.id)
+                        {
+                            self.focus_message(fallback);
+                            if let Some(current) = &mut self.message_focus {
+                                current.feedback = feedback;
+                            }
+                        } else if let Some(feedback) = feedback {
+                            self.status = feedback;
+                        }
+                    }
+                }
+            } else {
+                self.message_focus = Some(focus);
+            }
+        }
     }
 
     async fn send_draft(&mut self, room: i64, helper: &mut Helper) -> io::Result<()> {
@@ -1647,9 +1793,15 @@ impl Chat {
                 } else {
                     Alignment::Left
                 };
-                lines.push(TimelineRow::Text(
-                    Line::styled(line.into_owned(), Modifier::DIM).alignment(alignment),
-                ));
+                let styled = Line::styled(line.into_owned(), Modifier::DIM).alignment(alignment);
+                if let Some(target) = reply
+                    .message_id
+                    .filter(|&target| target > 0 && target != message.id)
+                {
+                    lines.push(TimelineRow::ReplyQuote(styled, target));
+                } else {
+                    lines.push(TimelineRow::Text(styled));
+                }
             }
         }
 
@@ -1739,7 +1891,9 @@ impl Chat {
         self.message_lines(message, width, kind, inline_image, show_sender)
             .into_iter()
             .map(|row| match row {
-                TimelineRow::Text(line) | TimelineRow::Bubble(BubbleRow { line, .. }) => line,
+                TimelineRow::Text(line)
+                | TimelineRow::ReplyQuote(line, _)
+                | TimelineRow::Bubble(BubbleRow { line, .. }) => line,
                 _ => unreachable!("message text contains only headers and bubbles"),
             })
             .collect()
@@ -2121,6 +2275,11 @@ impl Chat {
                     let area = item.hitbox(inner, row as u16, message.outgoing);
                     if !area.is_empty() {
                         self.pointer.targets.push((area, Hit::Message(message.id)));
+                        if let TimelineRow::ReplyQuote(_, target) = item {
+                            self.pointer
+                                .targets
+                                .push((area, Hit::ReplyTarget(message.id, *target)));
+                        }
                         if let TimelineRow::Bubble(bubble) = item {
                             for (columns, index) in &bubble.links {
                                 let start = columns.start.min(area.width);
@@ -2136,11 +2295,15 @@ impl Chat {
                     }
                 }
             }
-            let hovered = if let Some(Hit::Message(id) | Hit::Link(id, _)) = self.pointer.hit() {
-                Some(id)
-            } else {
-                None
-            };
+            let hovered_hit = self.pointer.hit();
+            let hovered =
+                if let Some(Hit::Message(id) | Hit::Link(id, _) | Hit::ReplyTarget(id, _)) =
+                    hovered_hit
+                {
+                    Some(id)
+                } else {
+                    None
+                };
             let mut previews = Vec::new();
             let mut cards = Vec::new();
             let mut selected_row = None;
@@ -2160,7 +2323,16 @@ impl Chat {
                         TimelineRow::Bubble(BubbleRow { line, .. }) if hovered => {
                             line.patch_style(Modifier::BOLD)
                         }
+                        TimelineRow::ReplyQuote(line, _)
+                            if matches!(
+                                hovered_hit,
+                                Some(Hit::ReplyTarget(id, _)) if id == position.message
+                            ) =>
+                        {
+                            line.patch_style(Modifier::UNDERLINED)
+                        }
                         TimelineRow::Text(line)
+                        | TimelineRow::ReplyQuote(line, _)
                         | TimelineRow::Bubble(BubbleRow { line, .. })
                         | TimelineRow::Receipt(line) => line,
                         TimelineRow::Image {
@@ -2304,12 +2476,21 @@ impl Chat {
                     "Type or paste one emoji   Enter Apply   Esc Back"
                 }
                 Some(_) => "←/→ Action   Enter Select   Esc Back",
+                None if focus.jumping_to.is_some() => "Jumping to replied message…   Esc Cancel",
                 None if focus.moving_older.is_some() => "Loading messages…   ← Chats   Esc Write",
                 None if self
                     .message_request
                     .is_some_and(|(_, room)| self.timeline == Some(room)) =>
                 {
                     "Updating message…"
+                }
+                None if focus.feedback.is_some() => {
+                    focus.feedback.as_deref().expect("checked feedback")
+                }
+                None if self.reply_target(focus.id).is_some() => {
+                    send_error.or(shared_media.status()).unwrap_or(
+                        "↑/↓ Messages   Enter Actions   g Jump to reply   ← Chats   Esc Write",
+                    )
                 }
                 None => send_error.or(shared_media.status()).unwrap_or(
                     "↑/↓ Messages   Enter Actions   ← Chats   Esc Write   1–9 Quick react",
@@ -2449,6 +2630,7 @@ impl Chat {
                     MessageAction::OpenPost => " Open post ",
                     MessageAction::OpenStory => " Open story ",
                     MessageAction::OpenImage => " Open image ",
+                    MessageAction::JumpToReply => " Jump to reply ",
                     MessageAction::Reply => " Reply ",
                     MessageAction::React => " React ",
                     MessageAction::Delete => " Delete ",
@@ -3635,5 +3817,148 @@ mod tests {
             .unwrap();
         assert!(chat.pointer.sidebar.width > 0);
         assert!(chat.pointer.timeline.width < 80);
+    }
+
+    #[test]
+    fn jumping_to_loaded_reply_focuses_the_original_message() {
+        let mut chat = Chat {
+            timeline: Some(1),
+            ..Chat::default()
+        };
+        for value in [
+            json!({"id": 10, "chat_id": 1, "outgoing": false, "text": "Original"}),
+            json!({
+                "id": 11,
+                "chat_id": 1,
+                "outgoing": true,
+                "text": "Reply",
+                "reply_to": {"message_id": 10, "text": "Original"}
+            }),
+            json!({
+                "id": 12,
+                "chat_id": 1,
+                "outgoing": false,
+                "text": "Unlinked reply",
+                "reply_to": {"text": "Someone"}
+            }),
+        ] {
+            chat.history
+                .insert_live(serde_json::from_value(value).unwrap());
+        }
+
+        assert!(
+            chat.message_actions(11)
+                .contains(&MessageAction::JumpToReply)
+        );
+        assert!(
+            !chat
+                .message_actions(10)
+                .contains(&MessageAction::JumpToReply)
+        );
+        assert!(
+            !chat
+                .message_actions(12)
+                .contains(&MessageAction::JumpToReply)
+        );
+
+        chat.focus_message(11);
+        chat.jump_to_message(11, 10);
+        assert_eq!(chat.message_focus.as_ref().map(|focus| focus.id), Some(10));
+        assert!(chat.message_focus.as_ref().unwrap().jumping_to.is_none());
+    }
+
+    #[test]
+    fn jumping_to_older_reply_pages_history_and_focuses_target() {
+        let mut chat = Chat {
+            timeline: Some(1),
+            ..Chat::default()
+        };
+        chat.history.queued = None;
+        chat.history.accept_page(
+            1,
+            Page::Latest,
+            serde_json::from_value(json!({
+                "messages": [
+                    {
+                        "id": 25,
+                        "chat_id": 1,
+                        "outgoing": true,
+                        "text": "Replying to older",
+                        "reply_to": {"message_id": 5, "text": "Older original"}
+                    }
+                ],
+                "has_more": true
+            }))
+            .unwrap(),
+        );
+
+        chat.focus_message(25);
+        chat.jump_to_message(25, 5);
+        assert!(chat.history.queued == Some(Page::Before(25)));
+        assert_eq!(
+            chat.message_focus
+                .as_ref()
+                .and_then(|focus| focus.jumping_to),
+            Some(JumpTarget {
+                target: 5,
+                older: true,
+                remaining_pages: MAX_JUMP_PAGES,
+            })
+        );
+
+        let page = chat.history.queued.take().unwrap();
+        chat.finish_history(
+            HistoryRequest {
+                id: 1,
+                room: 1,
+                page,
+            },
+            helper::Reply {
+                id: 1,
+                result: Some(json!({
+                    "messages": [
+                        {"id": 5, "chat_id": 1, "outgoing": false, "text": "Older original"}
+                    ],
+                    "has_more": false
+                })),
+                error: None,
+            },
+        );
+        assert_eq!(chat.message_focus.as_ref().map(|focus| focus.id), Some(5));
+        assert!(chat.message_focus.as_ref().unwrap().jumping_to.is_none());
+        assert!(chat.history.queued.is_none());
+    }
+
+    #[test]
+    fn jumping_to_missing_reply_in_loaded_range_shows_feedback_without_paging() {
+        let mut chat = Chat {
+            timeline: Some(1),
+            ..Chat::default()
+        };
+        chat.history.queued = None;
+        for value in [
+            json!({"id": 10, "chat_id": 1, "outgoing": false, "text": "Earlier"}),
+            json!({
+                "id": 15,
+                "chat_id": 1,
+                "outgoing": true,
+                "text": "Reply to deleted",
+                "reply_to": {"message_id": 12, "text": "Deleted"}
+            }),
+        ] {
+            chat.history
+                .insert_live(serde_json::from_value(value).unwrap());
+        }
+
+        chat.focus_message(15);
+        chat.jump_to_message(15, 12);
+        assert!(chat.history.queued.is_none());
+        let focus = chat.message_focus.as_ref().unwrap();
+        assert_eq!(focus.id, 15);
+        assert!(focus.jumping_to.is_none());
+        assert_eq!(
+            focus.feedback.as_deref(),
+            Some("Replied message is not available")
+        );
     }
 }
