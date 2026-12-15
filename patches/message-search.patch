@@ -1,0 +1,819 @@
+diff --git a/helper/internal/backend/link.go b/helper/internal/backend/link.go
+index e98aed3..ca6e2ce 100644
+--- a/helper/internal/backend/link.go
++++ b/helper/internal/backend/link.go
+@@ -6,6 +6,7 @@ import (
+ 	"context"
+ 	"strings"
+ 
++	"github.com/erictran308/tuimeta/helper/internal/history"
+ 	"github.com/erictran308/tuimeta/helper/internal/proto"
+ )
+ 
+@@ -111,6 +112,13 @@ type StoryClient interface {
+ 	ReplyStory(ctx context.Context, reelID, ownerID, mediaID, username, text string) error
+ }
+ 
++// MessageSearcher is a network that searches messages and loads surrounding
++// history for jumping to a match.
++type MessageSearcher interface {
++	SearchMessages(ctx context.Context, chat *ChatRef, query string) ([]proto.MessageSearchResult, error)
++	FetchAround(ctx context.Context, chat ChatRef, netMessageID string, timestampMs int64, limit int) (history.Page, int64, error)
++}
++
+ // PostCode reports whether s can be a post's code in a link: Instagram's
+ // shortcodes and Threads' are letters, digits, '-' and '_' (a private
+ // account's longer than a public one's).
+diff --git a/helper/internal/fake/fake.go b/helper/internal/fake/fake.go
+index ca235be..e4b888a 100644
+--- a/helper/internal/fake/fake.go
++++ b/helper/internal/fake/fake.go
+@@ -631,3 +631,66 @@ func (f *Fake) Fetch(ctx context.Context, ref ids.FileRef, w io.Writer) error {
+ 	}
+ 	return nil
+ }
++
++var _ backend.MessageSearcher = (*Fake)(nil)
++
++func (f *Fake) SearchMessages(_ context.Context, ref *backend.ChatRef, query string) ([]proto.MessageSearchResult, error) {
++	if f.net == proto.Threads {
++		return nil, errNoChats
++	}
++	q := strings.TrimSpace(query)
++	if q == "" {
++		return []proto.MessageSearchResult{}, nil
++	}
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	w, err := f.world()
++	if err != nil {
++		return nil, err
++	}
++	var results []proto.MessageSearchResult
++	collect := func(c *chat) {
++		for _, pm := range c.log.Search(q, 50) {
++			if !f.sent[c.id] {
++				f.sent[c.id] = true
++				f.d.Events.Chat(f.chatObject(c))
++			}
++			results = append(results, proto.MessageSearchResult{
++				ChatID:      c.id,
++				ChatTitle:   c.title,
++				MessageID:   pm.ID,
++				SenderID:    pm.SenderID,
++				Date:        pm.Date,
++				TimestampMs: pm.Date * 1000,
++				Snippet:     history.MessageSnippet(pm),
++			})
++		}
++	}
++	if ref != nil {
++		c := w.byChat[ref.ID]
++		if c == nil {
++			return nil, proto.ErrNoChat
++		}
++		collect(c)
++	} else {
++		for _, c := range w.chats {
++			collect(c)
++		}
++	}
++	if len(results) > 50 {
++		results = results[:50]
++	}
++	return results, nil
++}
++
++func (f *Fake) FetchAround(ctx context.Context, ref backend.ChatRef, _ string, _ int64, limit int) (history.Page, int64, error) {
++	page, err := f.History(ctx, ref, history.Query{Limit: limit})
++	if err != nil {
++		return history.Page{}, 0, err
++	}
++	var target int64
++	if len(page.Messages) > 0 {
++		target = page.Messages[len(page.Messages)-1].ID
++	}
++	return page, target, nil
++}
+diff --git a/helper/internal/history/history.go b/helper/internal/history/history.go
+index 3f82084..8838b10 100644
+--- a/helper/internal/history/history.go
++++ b/helper/internal/history/history.go
+@@ -7,6 +7,7 @@ package history
+ import (
+ 	"slices"
+ 	"sort"
++	"strings"
+ 	"sync"
+ 
+ 	"github.com/erictran308/tuimeta/helper/internal/proto"
+@@ -119,6 +120,74 @@ func (l *Log) All() []proto.Message {
+ 	return slices.Clone(l.msgs)
+ }
+ 
++// Search returns loaded non-service messages matching query, newest first.
++func (l *Log) Search(query string, limit int) []proto.Message {
++	q := strings.ToLower(strings.TrimSpace(query))
++	if q == "" {
++		return nil
++	}
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	var matches []proto.Message
++	for i := len(l.msgs) - 1; i >= 0; i-- {
++		m := l.msgs[i]
++		if m.Service != "" {
++			continue
++		}
++		if MessageMatches(m, q) {
++			matches = append(matches, m)
++			if limit > 0 && len(matches) >= limit {
++				break
++			}
++		}
++	}
++	return matches
++}
++
++// MessageMatches reports whether m matches a pre-lowercased query string.
++func MessageMatches(m proto.Message, lowerQuery string) bool {
++	if strings.Contains(strings.ToLower(m.Text), lowerQuery) ||
++		strings.Contains(strings.ToLower(m.Unsupported), lowerQuery) {
++		return true
++	}
++	if m.ReplyTo != nil && strings.Contains(strings.ToLower(m.ReplyTo.Text), lowerQuery) {
++		return true
++	}
++	if m.LinkPreview != nil && (strings.Contains(strings.ToLower(m.LinkPreview.Title), lowerQuery) ||
++		strings.Contains(strings.ToLower(m.LinkPreview.URL), lowerQuery)) {
++		return true
++	}
++	return false
++}
++
++// MessageSnippet returns a concise one-line snippet describing m.
++func MessageSnippet(m proto.Message) string {
++	text := strings.Join(strings.Fields(m.Text), " ")
++	if text == "" && m.ReplyTo != nil {
++		text = strings.Join(strings.Fields(m.ReplyTo.Text), " ")
++	}
++	if text == "" && m.LinkPreview != nil {
++		text = strings.Join(strings.Fields(m.LinkPreview.Title), " ")
++		if text == "" {
++			text = m.LinkPreview.URL
++		}
++	}
++	if text == "" {
++		text = strings.Join(strings.Fields(m.Unsupported), " ")
++	}
++	if text == "" {
++		return "Message"
++	}
++	if len(text) > 120 {
++		for i := 119; i >= 0; i-- {
++			if (text[i] & 0xc0) != 0x80 {
++				return text[:i] + "…"
++			}
++		}
++	}
++	return text
++}
++
+ // SetComplete records whether the log reaches the chat's first message.
+ func (l *Log) SetComplete(c bool) {
+ 	l.mu.Lock()
+diff --git a/helper/internal/instagram/send.go b/helper/internal/instagram/send.go
+index b51ae36..11fe7ad 100644
+--- a/helper/internal/instagram/send.go
++++ b/helper/internal/instagram/send.go
+@@ -17,6 +17,7 @@ import (
+ 	"go.mau.fi/util/variationselector"
+ 
+ 	"github.com/erictran308/tuimeta/helper/internal/backend"
++	"github.com/erictran308/tuimeta/helper/internal/history"
+ 	"github.com/erictran308/tuimeta/helper/internal/hlog"
+ 	"github.com/erictran308/tuimeta/helper/internal/proto"
+ )
+@@ -673,3 +674,71 @@ func (b *Instagram) OpenDM(ctx context.Context, ref backend.UserRef) (int64, err
+ 	}
+ 	return c.id, nil
+ }
++
++var _ backend.MessageSearcher = (*Instagram)(nil)
++
++func (b *Instagram) SearchMessages(ctx context.Context, ref *backend.ChatRef, query string) ([]proto.MessageSearchResult, error) {
++	q := strings.TrimSpace(query)
++	if q == "" {
++		return []proto.MessageSearchResult{}, nil
++	}
++	if ref != nil {
++		b.mu.Lock()
++		c, err := b.chatOf(*ref)
++		needFetch := err == nil && !c.fetched
++		b.mu.Unlock()
++		if err != nil {
++			return nil, err
++		}
++		if needFetch {
++			_, _ = b.History(ctx, *ref, history.Query{Limit: 40})
++		}
++	}
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	var results []proto.MessageSearchResult
++	collect := func(c *chat) {
++		if c.left {
++			return
++		}
++		for _, pm := range c.log.Search(q, 50) {
++			if !b.sent[c.id] {
++				b.tellChat(c)
++			}
++			results = append(results, proto.MessageSearchResult{
++				ChatID:      c.id,
++				ChatTitle:   b.title(c),
++				MessageID:   pm.ID,
++				SenderID:    pm.SenderID,
++				Date:        pm.Date,
++				TimestampMs: pm.Date * 1000,
++				Snippet:     history.MessageSnippet(pm),
++			})
++		}
++	}
++	if ref != nil {
++		if c, err := b.chatOf(*ref); err == nil {
++			collect(c)
++		}
++	} else {
++		for _, c := range b.chats {
++			collect(c)
++		}
++	}
++	if len(results) > 50 {
++		results = results[:50]
++	}
++	return results, nil
++}
++
++func (b *Instagram) FetchAround(ctx context.Context, ref backend.ChatRef, _ string, _ int64, limit int) (history.Page, int64, error) {
++	page, err := b.History(ctx, ref, history.Query{Limit: limit})
++	if err != nil {
++		return history.Page{}, 0, err
++	}
++	var target int64
++	if len(page.Messages) > 0 {
++		target = page.Messages[len(page.Messages)-1].ID
++	}
++	return page, target, nil
++}
+diff --git a/helper/internal/messenger/actions.go b/helper/internal/messenger/actions.go
+index 21a0041..384e815 100644
+--- a/helper/internal/messenger/actions.go
++++ b/helper/internal/messenger/actions.go
+@@ -862,7 +862,7 @@ func (m *Messenger) Search(ctx context.Context, query string) ([]proto.SearchRes
+ 		Query: query,
+ 		SupportedTypes: []table.SearchType{
+ 			table.SearchTypeContact, table.SearchTypeGroup, table.SearchTypePage, table.SearchTypeNonContact,
+-			table.SearchTypeCommunityMessagingThread,
++			table.SearchTypeTAMContact, table.SearchTypeTAMThread, table.SearchTypeCommunityMessagingThread,
+ 		},
+ 		SurfaceType: 5,
+ 	})
+diff --git a/helper/internal/messenger/search.go b/helper/internal/messenger/search.go
+new file mode 100644
+index 0000000..cca1f4a
+--- /dev/null
++++ b/helper/internal/messenger/search.go
+@@ -0,0 +1,284 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package messenger
++
++import (
++	"cmp"
++	"context"
++	"fmt"
++	"slices"
++	"strconv"
++	"strings"
++	"time"
++
++	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
++	"go.mau.fi/mautrix-meta/pkg/messagix/table"
++
++	"github.com/erictran308/tuimeta/helper/internal/backend"
++	"github.com/erictran308/tuimeta/helper/internal/history"
++	"github.com/erictran308/tuimeta/helper/internal/proto"
++)
++
++var _ backend.MessageSearcher = (*Messenger)(nil)
++
++const maxMessageSearchResults = 50
++
++// SearchMessages searches messages through Messenger's Lightspeed search task
++// (and scans loaded/restored messages in encrypted or local logs).
++func (m *Messenger) SearchMessages(ctx context.Context, chat *backend.ChatRef, query string) ([]proto.MessageSearchResult, error) {
++	q := strings.TrimSpace(query)
++	if q == "" {
++		return []proto.MessageSearchResult{}, nil
++	}
++
++	var rows []*table.LSInsertSearchResult
++	var primaryErr error
++	m.mu.Lock()
++	hasMeta := m.meta != nil
++	targetEncrypted := false
++	if chat != nil {
++		if c, err := m.chatOf(chat.ID); err == nil {
++			targetEncrypted = c.encrypted
++		}
++	}
++	m.mu.Unlock()
++
++	if hasMeta {
++		tbl, err := m.run(ctx, "search_messages", &socket.SearchUserTask{
++			Query:          q,
++			SupportedTypes: []table.SearchType{table.SearchTypeIntegratedMessageSearchThread},
++			SurfaceType:    15,
++		})
++		if err != nil {
++			primaryErr = err
++		} else if tbl != nil {
++			rows = append(rows, tbl.LSInsertSearchResult...)
++		}
++		if secTbl, secErr := m.run(ctx, "search_messages", &socket.SearchUserTask{
++			Query:          q,
++			SupportedTypes: []table.SearchType{table.SearchTypeIntegratedMessageSearchThread},
++			SurfaceType:    15,
++			Secondary:      true,
++		}); secErr == nil && secTbl != nil {
++			rows = append(rows, secTbl.LSInsertSearchResult...)
++		}
++	}
++
++	m.mu.Lock()
++	defer m.mu.Unlock()
++
++	results := make([]proto.MessageSearchResult, 0)
++	seenNet := map[string]bool{}
++	seenID := map[int64]bool{}
++
++	for _, r := range rows {
++		if r.Type_ != table.SearchTypeIntegratedMessageSearchThread && r.MessageId == "" {
++			continue
++		}
++		key, err := strconv.ParseInt(r.ResultId, 10, 64)
++		if err != nil {
++			continue
++		}
++		c := m.lookupChat(key)
++		if c == nil || !m.visible(c) {
++			continue
++		}
++		if chat != nil && c.id != chat.ID {
++			continue
++		}
++		dedupKey := fmt.Sprintf("%d:%s", c.id, r.MessageId)
++		if r.MessageId != "" && seenNet[dedupKey] {
++			continue
++		}
++		if r.MessageId != "" {
++			seenNet[dedupKey] = true
++		}
++		if !m.sent[c.id] {
++			m.sent[c.id] = true
++			m.sendChat(c)
++		}
++		var messageID, senderID int64
++		if msg := c.msgs[r.MessageId]; msg != nil {
++			if len(msg.ids) > 0 {
++				messageID = msg.ids[0]
++				seenID[messageID] = true
++			}
++			if msg.sender != 0 {
++				senderID = m.person(msg.sender).id
++			}
++		}
++		ts := r.MessageTimestampMs
++		results = append(results, proto.MessageSearchResult{
++			ChatID:       c.id,
++			ChatTitle:    m.title(c),
++			MessageID:    messageID,
++			NetMessageID: r.MessageId,
++			SenderID:     senderID,
++			Date:         ts / 1000,
++			TimestampMs:  ts,
++			Snippet:      firstNonEmpty(oneLine(r.ContextLine), oneLine(r.DisplayName), q),
++		})
++	}
++
++	if chat != nil {
++		if c, err := m.chatOf(chat.ID); err == nil {
++			appendLogMatches(m, c, q, seenID, &results)
++		} else if primaryErr != nil {
++			return nil, primaryErr
++		}
++	} else {
++		for _, c := range m.byID {
++			if m.visible(c) {
++				appendLogMatches(m, c, q, seenID, &results)
++			}
++		}
++	}
++
++	if len(results) == 0 && primaryErr != nil && !targetEncrypted {
++		return nil, primaryErr
++	}
++
++	slices.SortFunc(results, func(a, b proto.MessageSearchResult) int {
++		if c := cmp.Compare(b.TimestampMs, a.TimestampMs); c != 0 {
++			return c
++		}
++		if c := cmp.Compare(b.Date, a.Date); c != 0 {
++			return c
++		}
++		return cmp.Compare(b.MessageID, a.MessageID)
++	})
++	if len(results) > maxMessageSearchResults {
++		results = results[:maxMessageSearchResults]
++	}
++	return results, nil
++}
++
++func appendLogMatches(m *Messenger, c *chat, query string, seenID map[int64]bool, results *[]proto.MessageSearchResult) {
++	for _, pm := range c.log.Search(query, maxMessageSearchResults) {
++		if seenID[pm.ID] {
++			continue
++		}
++		seenID[pm.ID] = true
++		if !m.sent[c.id] {
++			m.sent[c.id] = true
++			m.sendChat(c)
++		}
++		*results = append(*results, proto.MessageSearchResult{
++			ChatID:      c.id,
++			ChatTitle:   m.title(c),
++			MessageID:   pm.ID,
++			SenderID:    pm.SenderID,
++			Date:        pm.Date,
++			TimestampMs: pm.Date * 1000,
++			Snippet:     history.MessageSnippet(pm),
++		})
++	}
++}
++
++// FetchAround loads a history page around a message identified by netMessageID
++// and/or timestampMs, fetching that slice from Messenger if not loaded yet.
++func (m *Messenger) FetchAround(ctx context.Context, ref backend.ChatRef, netMessageID string, timestampMs int64, limit int) (history.Page, int64, error) {
++	m.mu.Lock()
++	c, err := m.chatOf(ref.ID)
++	if err != nil {
++		m.mu.Unlock()
++		return history.Page{}, 0, err
++	}
++	if netMessageID != "" {
++		if msg := c.msgs[netMessageID]; msg != nil && len(msg.ids) > 0 {
++			target := msg.ids[0]
++			m.mu.Unlock()
++			page, err := m.History(ctx, ref, history.Query{Around: &target, Limit: limit})
++			return page, target, err
++		}
++	}
++	key, thread := c.key, c.threadKey()
++	m.mu.Unlock()
++
++	if meta, err := m.connected(); err == nil && meta != nil && (timestampMs > 0 || netMessageID != "") {
++		refTs := timestampMs + 1
++		if timestampMs <= 0 {
++			refTs = m.now().UnixMilli()
++		}
++		task := &socket.FetchMessagesTask{
++			ThreadKey:            thread,
++			ReferenceTimestampMs: refTs,
++			ReferenceMessageId:   netMessageID,
++			SyncGroup:            1,
++			Cursor:               meta.Cursor(1),
++		}
++		woke := make(chan struct{})
++		m.mu.Lock()
++		m.waiters[key] = append(m.waiters[key], woke)
++		m.mu.Unlock()
++		if _, err := m.run(ctx, "history", task); err == nil {
++			alreadyLoaded := false
++			if netMessageID != "" {
++				m.mu.Lock()
++				if cur, curErr := m.chatOf(ref.ID); curErr == nil {
++					if msg := cur.msgs[netMessageID]; msg != nil && len(msg.ids) > 0 {
++						alreadyLoaded = true
++					}
++				}
++				m.mu.Unlock()
++			}
++			if !alreadyLoaded {
++				timer := time.NewTimer(HistoryWait)
++				defer timer.Stop()
++				select {
++				case <-woke:
++				case <-timer.C:
++				case <-ctx.Done():
++					return history.Page{}, 0, ctx.Err()
++				}
++			}
++		}
++	}
++
++	m.mu.Lock()
++	c, err = m.chatOf(ref.ID)
++	if err != nil {
++		m.mu.Unlock()
++		return history.Page{}, 0, err
++	}
++	var target int64
++	if netMessageID != "" {
++		if msg := c.msgs[netMessageID]; msg != nil && len(msg.ids) > 0 {
++			target = msg.ids[0]
++		}
++	}
++	if target == 0 && timestampMs > 0 {
++		targetSec := timestampMs / 1000
++		var bestDiff int64
++		for _, pm := range c.log.All() {
++			diff := pm.Date - targetSec
++			if diff < 0 {
++				diff = -diff
++			}
++			if target == 0 || diff < bestDiff {
++				target = pm.ID
++				bestDiff = diff
++			}
++		}
++	}
++	if target == 0 {
++		if newest, ok := c.log.Newest(); ok {
++			target = newest.ID
++		}
++	}
++	var page history.Page
++	if target > 0 {
++		page = m.pageOf(c, history.Query{Around: &target, Limit: limit})
++	} else {
++		page = m.pageOf(c, history.Query{Limit: limit})
++		if len(page.Messages) > 0 {
++			target = page.Messages[len(page.Messages)-1].ID
++		}
++	}
++	m.mu.Unlock()
++	page = m.gave(ref.ID, page)
++	if target == 0 && len(page.Messages) == 0 {
++		return history.Page{}, 0, proto.ErrNoMessage
++	}
++	return page, target, nil
++}
+diff --git a/helper/internal/messenger/search_test.go b/helper/internal/messenger/search_test.go
+new file mode 100644
+index 0000000..c894fe9
+--- /dev/null
++++ b/helper/internal/messenger/search_test.go
+@@ -0,0 +1,83 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package messenger
++
++import (
++	"context"
++	"testing"
++
++	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
++	"go.mau.fi/mautrix-meta/pkg/messagix/table"
++
++	"github.com/erictran308/tuimeta/helper/internal/backend"
++	"github.com/erictran308/tuimeta/helper/internal/proto"
++)
++
++func TestSearchMessagesQueriesLightspeedAndFetchAroundLoadsTarget(t *testing.T) {
++	h := newHarness(t)
++	h.apply(&table.LSTable{
++		LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{
++			dmThread(aliceID, -10, -10, 0),
++			groupThread(groupID, "Trip", -20),
++		},
++		LSInsertMessage: []*table.LSInsertMessage{
++			textMsg(aliceID, "mid.$inlog", aliceID, 1_700_000_010_000, "Coffee tomorrow?"),
++		},
++	})
++	chatID := h.chat(aliceID).id
++
++	h.meta.answer = func(tasks []socket.Task) (*table.LSTable, error) {
++		switch tt := tasks[0].(type) {
++		case *socket.SearchUserTask:
++			if tt.SurfaceType != 15 || len(tt.SupportedTypes) != 1 || tt.SupportedTypes[0] != table.SearchTypeIntegratedMessageSearchThread {
++				t.Fatalf("unexpected message search task: %+v", tt)
++			}
++			return &table.LSTable{LSInsertSearchResult: []*table.LSInsertSearchResult{
++				{
++					ResultId:           "100002",
++					Type_:              table.SearchTypeIntegratedMessageSearchThread,
++					DisplayName:        "Alice Example",
++					ContextLine:        "Old coffee spot",
++					MessageId:          "mid.$remote",
++					MessageTimestampMs: 1_690_000_000_000,
++				},
++				{
++					ResultId:           "999000999",
++					Type_:              table.SearchTypeIntegratedMessageSearchThread,
++					DisplayName:        "Trip",
++					ContextLine:        "Other chat match",
++					MessageId:          "mid.$other",
++					MessageTimestampMs: 1_695_000_000_000,
++				},
++			}}, nil
++		case *socket.FetchMessagesTask:
++			return &table.LSTable{LSInsertMessage: []*table.LSInsertMessage{
++				textMsg(aliceID, "mid.$remote", aliceID, 1_690_000_000_000, "Old coffee spot"),
++			}}, nil
++		}
++		return &table.LSTable{}, nil
++	}
++
++	ref := backend.ChatRef{ID: chatID, Network: proto.Messenger}
++	results, err := h.m.SearchMessages(context.Background(), &ref, "coffee")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(results) != 2 {
++		t.Fatalf("expected 2 results in thread, got %+v", results)
++	}
++	if results[0].Snippet != "Coffee tomorrow?" || results[0].MessageID == 0 {
++		t.Fatalf("unexpected newest hit: %+v", results[0])
++	}
++	if results[1].NetMessageID != "mid.$remote" || results[1].Snippet != "Old coffee spot" {
++		t.Fatalf("unexpected remote hit: %+v", results[1])
++	}
++
++	page, targetID, err := h.m.FetchAround(context.Background(), ref, "mid.$remote", 1_690_000_000_000, 10)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if targetID == 0 || len(page.Messages) == 0 {
++		t.Fatalf("expected fetched page around target, got target=%d len=%d", targetID, len(page.Messages))
++	}
++}
+diff --git a/helper/internal/proto/proto.go b/helper/internal/proto/proto.go
+index 3987d84..efa0963 100644
+--- a/helper/internal/proto/proto.go
++++ b/helper/internal/proto/proto.go
+@@ -412,3 +412,15 @@ type SearchResult struct {
+ 	Username string   `json:"username,omitempty"`
+ 	Kind     ChatKind `json:"kind"`
+ }
++
++// MessageSearchResult is a message hit found by search_messages.
++type MessageSearchResult struct {
++	ChatID       int64  `json:"chat_id"`
++	ChatTitle    string `json:"chat_title,omitempty"`
++	MessageID    int64  `json:"message_id,omitempty"`
++	NetMessageID string `json:"net_message_id,omitempty"`
++	SenderID     int64  `json:"sender_id,omitempty"`
++	Date         int64  `json:"date,omitempty"`
++	TimestampMs  int64  `json:"timestamp_ms,omitempty"`
++	Snippet      string `json:"snippet"`
++}
+diff --git a/helper/internal/server/handlers.go b/helper/internal/server/handlers.go
+index be8c91d..e2c0091 100644
+--- a/helper/internal/server/handlers.go
++++ b/helper/internal/server/handlers.go
+@@ -40,6 +40,8 @@ func init() {
+ 		"typing":          (*Server).typing,
+ 		"download":        (*Server).download,
+ 		"search":          (*Server).search,
++		"search_messages": (*Server).searchMessages,
++		"jump_message":    (*Server).jumpMessage,
+ 		"open_dm":         (*Server).openDM,
+ 		"mute":            (*Server).mute,
+ 		"load_feed":       (*Server).loadFeed,
+@@ -748,6 +750,109 @@ func (s *Server) search(c *call) (any, error) {
+ 	return map[string]any{"results": results}, nil
+ }
+ 
++func (s *Server) searchMessages(c *call) (any, error) {
++	p, err := decode[struct {
++		ChatID  int64  `json:"chat_id"`
++		Network string `json:"network"`
++		Query   string `json:"query"`
++	}](c.params)
++	if err != nil {
++		return nil, err
++	}
++	q := strings.TrimSpace(p.Query)
++	if len(q) > MaxQuery {
++		return nil, proto.Err(proto.BadRequest, "That search is too long.")
++	}
++	results := []proto.MessageSearchResult{}
++	if q == "" {
++		return map[string]any{"results": results}, nil
++	}
++	var chatPtr *backend.ChatRef
++	var b backend.Backend
++	if p.ChatID > 0 {
++		chat, cb, err := s.chat(p.ChatID)
++		if err != nil {
++			return nil, err
++		}
++		chatPtr = &chat
++		b = cb
++	} else {
++		n, nb, err := s.network(p.Network)
++		if err != nil {
++			return nil, err
++		}
++		if err := s.ready(n); err != nil {
++			return nil, err
++		}
++		b = nb
++	}
++	ms, ok := b.(backend.MessageSearcher)
++	if !ok {
++		return nil, proto.Err(proto.Unsupported, "Message search isn't supported for this network.")
++	}
++	found, err := ms.SearchMessages(c.ctx, chatPtr, q)
++	if err != nil {
++		return nil, err
++	}
++	results = append(results, found...)
++	return map[string]any{"results": results}, nil
++}
++
++func (s *Server) jumpMessage(c *call) (any, error) {
++	p, err := decode[struct {
++		ChatID       int64  `json:"chat_id"`
++		MessageID    int64  `json:"message_id"`
++		NetMessageID string `json:"net_message_id"`
++		TimestampMs  int64  `json:"timestamp_ms"`
++		Limit        int    `json:"limit"`
++	}](c.params)
++	if err != nil {
++		return nil, err
++	}
++	chat, b, err := s.chat(p.ChatID)
++	if err != nil {
++		return nil, err
++	}
++	lim := limit(p.Limit)
++	var page history.Page
++	targetID := p.MessageID
++	if p.MessageID > 0 {
++		page, err = b.History(c.ctx, chat, history.Query{Around: &targetID, Limit: lim})
++	} else {
++		ms, ok := b.(backend.MessageSearcher)
++		if !ok {
++			return nil, proto.Err(proto.Unsupported, "Jumping to search hits isn't supported for this network.")
++		}
++		page, targetID, err = ms.FetchAround(c.ctx, chat, p.NetMessageID, p.TimestampMs, lim)
++	}
++	if err != nil {
++		return nil, err
++	}
++	q := history.Query{Around: &targetID, Limit: lim}
++	messages, more, err := fitPage(page, q, PageBudget)
++	if err != nil {
++		return nil, err
++	}
++	hasNewer := false
++	if len(messages) > 0 {
++		var last struct {
++			ID int64 `json:"id"`
++		}
++		if json.Unmarshal(messages[len(messages)-1], &last) == nil && last.ID > 0 {
++			if tail, tailErr := b.History(c.ctx, chat, history.Query{After: &last.ID, Limit: 1}); tailErr == nil && len(tail.Messages) > 0 {
++				hasNewer = true
++			}
++		}
++	}
++	return map[string]any{
++		"messages":    messages,
++		"has_more":    more,
++		"has_newer":   hasNewer,
++		"backup_more": page.BackupMore,
++		"target_id":   targetID,
++	}, nil
++}
++
+ func (s *Server) openDM(c *call) (any, error) {
+ 	p, err := decode[struct {
+ 		Network string `json:"network"`
+diff --git a/helper/internal/server/server.go b/helper/internal/server/server.go
+index dc97f10..5d1ec05 100644
+--- a/helper/internal/server/server.go
++++ b/helper/internal/server/server.go
+@@ -293,7 +293,10 @@ func (s *Server) handle(line []byte) {
+ 
+ // cancellable are the requests cancel can call off: the loads, which only
+ // read, so one stopped halfway leaves nothing half done.
+-var cancellable = map[string]bool{"load_feed": true, "load_post": true, "load_comments": true}
++var cancellable = map[string]bool{
++	"load_feed": true, "load_post": true, "load_comments": true,
++	"search": true, "search_messages": true,
++}
+ 
+ // running is a call that can be called off.
+ type running struct {

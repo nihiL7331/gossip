@@ -93,33 +93,22 @@ gossip --fake
 
 ### 5. Sign in to Messenger and Instagram
 
-Gossip authenticates using your browser session cookies via `tuimeta-helper`. Sign in once per network:
+Gossip starts a local browser-based authentication page to sign in:
 
 ```sh
-# Sign in to Facebook Messenger
-gossip auth messenger
+# Connect Messenger, Instagram, or both
+gossip auth
 
-# Sign in to Instagram DMs
+# Or target a single network directly
+gossip auth messenger
 gossip auth instagram
 ```
 
-When prompted (`messenger browser cookies (hidden):` or `instagram browser cookies (hidden):`), paste a single-line, semicolon-separated HTTP `Cookie` header value (without a leading `Cookie:` prefix) and press `Enter`:
+Running `gossip auth` binds a short-lived, token-protected page on `127.0.0.1` and opens it in your browser. From there you can:
 
-- **Messenger** — must include at least `c_user`, `xs`, and `datr`:
-  ```text
-  c_user=...; xs=...; datr=...
-  ```
-- **Instagram** — must include at least `sessionid`, `ds_user_id`, and `csrftoken`:
-  ```text
-  sessionid=...; ds_user_id=...; csrftoken=...
-  ```
-
-**How to copy the cookie string from your browser:**
-
-1. Sign in to [messenger.com](https://www.messenger.com/) (or [facebook.com](https://www.facebook.com/)) or [instagram.com](https://www.instagram.com/) in your browser.
-2. Open DevTools (`F12`, `Ctrl+Shift+I`, or `Cmd+Option+I`), switch to the **Network** tab, and reload the page.
-3. Select the main document request and copy the value of the **`Cookie`** header under **Request Headers** (alternatively, read the individual cookie values under **Application** / **Storage** → **Cookies** and join them as `name=value; name=value`).
-4. Paste the string into Gossip's hidden prompt (input is intentionally not echoed) and press `Enter`.
+- **Use an existing browser session** — Gossip automatically scans local browser profiles (Chromium-family browsers like Helium, Chrome, Chromium, Brave, Vivaldi, Edge, Opera, Thorium, Qutebrowser, plus Firefox/Zen/LibreWolf/Floorp/Waterfox) for active Messenger or Instagram sessions so you can sign in with one click.
+- **Sign in to another account** — Launch an isolated temporary browser window to log in to any account (including 2FA) without touching your regular browser profile; Gossip captures the session automatically as soon as login finishes.
+- **Manual fallback** — Expand the manual paste fallback in the web UI, or run `gossip auth <messenger|instagram> --manual` in headless environments to paste a single-line, semicolon-separated HTTP `Cookie` header (`c_user`, `xs`, `datr` for Messenger; `sessionid`, `ds_user_id`, `csrftoken` for Instagram).
 
 See also the [tuimeta login instructions](https://github.com/erictran308/tuimeta#logging-in) for additional details.
 
@@ -144,13 +133,17 @@ gossip
 | Key / Input | Action |
 | --- | --- |
 | `↑` / `↓` or `k` / `j` | Move between conversations |
+| `Ctrl+K` | Search conversations and contacts |
+| `/` (in a chat or on a message) | Search messages via the Messenger/Instagram API (`Tab` switches between this chat and all chats) |
 | `n` / `N` | Jump to next / previous unread conversation |
-| `Page Up` / `Page Down` | Scroll the current conversation (loads older history at the top) |
+| `Page Up` / `Ctrl+B` / `Page Down` / `Ctrl+F` | Scroll the current conversation one page (loads older history at the top) |
+| `G` / `gg` (while browsing messages) | Jump to the latest / oldest loaded messages |
 | `End` (browsing) / `Ctrl+End` (writing) | Jump to the latest messages |
 | `Enter`, `→`, or `i` | Focus the composer and start writing |
 | `Enter` (while writing) | Send message or queued clipboard images |
 | `Esc` | Leave composer (keeps draft) or step back one level |
 | `←` (at start of composer / while browsing messages) | Return to the chat list |
+| `b` (from chat list) / `Alt+B` | Toggle the conversations sidebar |
 | `t` (from chat list) | Open appearance & reaction settings |
 | `r` (in an encrypted Messenger chat) | Open Messenger 6-digit backup PIN prompt |
 | `q` (outside composer) | Quit Gossip |
@@ -162,6 +155,7 @@ If a message fails to send, the draft remains in the composer so you can edit or
 
 From the composer, press `↑` to highlight messages in the timeline (`↑`/`↓` to move, `Enter` to open the action menu, `Esc` to back out):
 
+- **Jump to reply** — On a message replying to another message, choose **Jump to reply** (or press `g` while highlighted, or click the `↪` quote line) to jump directly to the original message.
 - **Reply** — Returns to the composer with a quote (`Ctrl+R` clears the quote while keeping your draft).
 - **React** — Pick an emoji with `←`/`→` and press `Enter`, choose **Custom…** to type or paste an emoji, or **Remove** to clear your reaction. While a message is highlighted, keys `1`–`9` apply your configured quick reactions.
 - **Delete** — Unsend your own deletable messages (asks for confirmation).

@@ -20,6 +20,8 @@ git -C "$build_dir/source" apply "$repo_dir/patches/messenger-nicknames.patch"
 git -C "$build_dir/source" apply "$repo_dir/patches/instagram-nicknames.patch"
 git -C "$build_dir/source" apply "$repo_dir/patches/instagram-stories.patch"
 git -C "$build_dir/source" apply "$repo_dir/patches/read-receipts.patch"
+git -C "$build_dir/source" apply "$repo_dir/patches/message-search.patch"
+git -C "$build_dir/source" apply "$repo_dir/patches/messenger-startup-state.patch"
 
 # Meta removed the encrypted device identity lookup used by Tuimeta's original pin.
 # Apply the upstream fix to that pin so the rest of the helper keeps its existing APIs.
@@ -32,6 +34,7 @@ git -C "$mautrix_dir" fetch -q --depth=2 https://github.com/mautrix/meta.git \
 git -C "$mautrix_dir" checkout -q --detach "$mautrix_base"
 git -C "$mautrix_dir" diff "$registration_fix^" "$registration_fix" > "$build_dir/registration.patch"
 git -C "$mautrix_dir" apply "$build_dir/registration.patch"
+git -C "$mautrix_dir" apply "$repo_dir/patches/mautrix-sync-state.patch"
 
 cd "$build_dir/source/helper"
 go mod edit -replace "go.mau.fi/mautrix-meta=$mautrix_dir"

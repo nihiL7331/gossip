@@ -1,0 +1,33 @@
+diff --git a/pkg/messagix/client.go b/pkg/messagix/client.go
+index bd86b67..553faa0 100644
+--- a/pkg/messagix/client.go
++++ b/pkg/messagix/client.go
+@@ -176,6 +176,28 @@ func (c *Client) LoadState(state json.RawMessage) error {
+ 	return nil
+ }
+ 
++// LoadSyncState restores only the socket sync cursors and packet counter from
++// a previously dumped state, keeping the configs from a freshly loaded page.
++func (c *Client) LoadSyncState(state json.RawMessage) error {
++	if c == nil {
++		return ErrClientIsNil
++	}
++	var dumped dumpedState
++	if err := json.Unmarshal(state, &dumped); err != nil {
++		return err
++	} else if !dumped.Timestamp.IsZero() && time.Since(dumped.Timestamp) > MaxCachedStateAge {
++		return fmt.Errorf("%w (created at %s)", ErrCachedStateTooOld, dumped.Timestamp)
++	}
++	if dumped.SyncStore == nil || c.configs == nil {
++		return errors.New("cached state is missing sync data")
++	}
++	c.syncManager = c.newSyncManager()
++	c.syncManager.store = dumped.SyncStore
++	c.packetsSent.Store(uint32(dumped.PacketsSent))
++	c.socketWasSynced.Store(true)
++	return nil
++}
++
+ func (c *Client) LoadMessagesPage(ctx context.Context) (types.UserInfo, *table.LSTable, error) {
+ 	if c == nil {
+ 		return nil, nil, ErrClientIsNil

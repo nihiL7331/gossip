@@ -1,4 +1,5 @@
 mod appearance;
+mod auth;
 mod chat;
 mod clipboard;
 mod composer;
@@ -6,12 +7,13 @@ mod helper;
 mod history;
 mod links;
 mod photos;
+mod search;
 mod settings;
 mod shared_media;
 mod stories;
 mod voice;
 
-use std::{env, error::Error, ffi::OsString, io::IsTerminal};
+use std::{env, error::Error, ffi::OsString, io::IsTerminal, process::ExitCode};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use image::{DynamicImage, ImageReader};
@@ -22,28 +24,25 @@ use ratatui::{
 };
 use ratatui_image::{StatefulImage, picker::Picker};
 
-use crate::helper::Network;
+use crate::{auth::AuthMode, helper::Network};
 
 const USAGE: &str = "\
 Usage: gossip [--fake]
-       gossip auth <messenger|instagram>
+       gossip auth [messenger|instagram] [--manual]
        gossip preview <IMAGE>
 
 Read Facebook Messenger and Instagram chats in the terminal.";
 
 enum Command {
     Help,
-    Chat {
-        network: Option<Network>,
-        fake: bool,
-    },
+    Chat { auth: Option<AuthMode>, fake: bool },
     Preview(OsString),
 }
 
 fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Command, &'static str> {
     let Some(first) = args.next() else {
         return Ok(Command::Chat {
-            network: None,
+            auth: None,
             fake: false,
         });
     };
@@ -54,21 +53,34 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Command, &'sta
                 return Err(USAGE);
             }
             Ok(Command::Chat {
-                network: None,
+                auth: None,
                 fake: true,
             })
         }
         Some("auth") => {
-            let network = match args.next().as_deref().and_then(|arg| arg.to_str()) {
-                Some("messenger") => Network::Messenger,
-                Some("instagram") => Network::Instagram,
+            let auth = match args.next().as_deref().and_then(|arg| arg.to_str()) {
+                None => AuthMode::Browser(None),
+                Some(arg @ ("messenger" | "instagram")) => {
+                    let network = if arg == "messenger" {
+                        Network::Messenger
+                    } else {
+                        Network::Instagram
+                    };
+                    match args.next().as_deref().and_then(|flag| flag.to_str()) {
+                        None => AuthMode::Browser(Some(network)),
+                        Some("--manual") => {
+                            if args.next().is_some() {
+                                return Err(USAGE);
+                            }
+                            AuthMode::Manual(network)
+                        }
+                        _ => return Err(USAGE),
+                    }
+                }
                 _ => return Err(USAGE),
             };
-            if args.next().is_some() {
-                return Err(USAGE);
-            }
             Ok(Command::Chat {
-                network: Some(network),
+                auth: Some(auth),
                 fake: false,
             })
         }
@@ -85,7 +97,15 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Command, &'sta
     }
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> ExitCode {
+    if let Err(error) = run() {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
     let command = parse_args(env::args_os().skip(1))?;
     if matches!(command, Command::Help) {
         println!("{USAGE}");
@@ -96,7 +116,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     match command {
         Command::Help => unreachable!(),
-        Command::Chat { network, fake } => chat::start(network, fake),
+        Command::Chat { auth, fake } => chat::start(auth, fake),
         Command::Preview(path) => {
             let image = ImageReader::open(path)?.with_guessed_format()?.decode()?;
             ratatui::run(|terminal| run_preview(terminal, image))
@@ -149,28 +169,49 @@ mod tests {
         assert!(matches!(
             parse(&[]),
             Ok(Command::Chat {
-                network: None,
+                auth: None,
                 fake: false
             })
         ));
         assert!(matches!(
             parse(&["--fake"]),
             Ok(Command::Chat {
-                network: None,
+                auth: None,
                 fake: true
+            })
+        ));
+        assert!(matches!(
+            parse(&["auth"]),
+            Ok(Command::Chat {
+                auth: Some(AuthMode::Browser(None)),
+                fake: false
             })
         ));
         assert!(matches!(
             parse(&["auth", "messenger"]),
             Ok(Command::Chat {
-                network: Some(Network::Messenger),
+                auth: Some(AuthMode::Browser(Some(Network::Messenger))),
                 fake: false
             })
         ));
         assert!(matches!(
             parse(&["auth", "instagram"]),
             Ok(Command::Chat {
-                network: Some(Network::Instagram),
+                auth: Some(AuthMode::Browser(Some(Network::Instagram))),
+                fake: false
+            })
+        ));
+        assert!(matches!(
+            parse(&["auth", "messenger", "--manual"]),
+            Ok(Command::Chat {
+                auth: Some(AuthMode::Manual(Network::Messenger)),
+                fake: false
+            })
+        ));
+        assert!(matches!(
+            parse(&["auth", "instagram", "--manual"]),
+            Ok(Command::Chat {
+                auth: Some(AuthMode::Manual(Network::Instagram)),
                 fake: false
             })
         ));
@@ -179,8 +220,10 @@ mod tests {
             Ok(Command::Preview(path)) if path == "photo.png"
         ));
         assert!(matches!(parse(&["--help"]), Ok(Command::Help)));
-        assert!(parse(&["auth"]).is_err());
+        assert!(parse(&["auth", "--manual"]).is_err());
         assert!(parse(&["auth", "other"]).is_err());
+        assert!(parse(&["auth", "messenger", "--bogus"]).is_err());
+        assert!(parse(&["auth", "messenger", "--manual", "extra"]).is_err());
         assert!(parse(&["preview"]).is_err());
         assert!(parse(&["chat"]).is_err());
     }
