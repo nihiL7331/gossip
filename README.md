@@ -140,6 +140,7 @@ gossip
 | `Enter` (while writing) | Send message or queued clipboard images |
 | `Esc` | Leave composer (keeps draft) or step back one level |
 | `←` (at start of composer / while browsing messages) | Return to the chat list |
+| `b` (from chat list) / `Ctrl+B` | Toggle the conversations sidebar |
 | `t` (from chat list) | Open appearance & reaction settings |
 | `r` (in an encrypted Messenger chat) | Open Messenger 6-digit backup PIN prompt |
 | `q` (outside composer) | Quit Gossip |

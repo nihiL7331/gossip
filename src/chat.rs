@@ -56,7 +56,7 @@ use crate::{
 };
 
 const BROWSE_CONTROLS: &str =
-    "↑/↓ Chats   n/N Unread   s Stories   Enter Write   t Settings   q Quit";
+    "↑/↓ Chats   n/N Unread   b Sidebar   s Stories   Enter Write   t Settings   q Quit";
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -302,6 +302,7 @@ struct Chat {
     message_request: Option<(u64, i64)>,
     kitty_graphics: bool,
     editing: bool,
+    sidebar_hidden: bool,
 }
 
 pub fn start(auth: Option<crate::auth::AuthMode>, fake: bool) -> Result<(), Box<dyn Error>> {
@@ -461,6 +462,11 @@ async fn run(
                         {
                             chat.settings = None;
                         }
+                    } else if key.kind == KeyEventKind::Press
+                        && key.code == KeyCode::Char('b')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        chat.toggle_sidebar();
                     } else if chat.message_focus.is_some() {
                         chat.message_key(key, helper, &mut shared_media).await?;
                     } else if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
@@ -481,6 +487,7 @@ async fn run(
                                 if key.code == KeyCode::Esc || (key.modifiers.is_empty() && composer.at_start()) => {
                                 clipboard.cancel();
                                 chat.editing = false;
+                                chat.sidebar_hidden = false;
                             }
                             KeyCode::Up if composer.sending.is_none() => {
                                 clipboard.cancel();
@@ -506,6 +513,8 @@ async fn run(
                             KeyCode::Char('q') => return Ok(()),
                             KeyCode::Char('t') if key.kind == KeyEventKind::Press
                                 && key.modifiers.is_empty() => chat.settings = Some(Settings::new()),
+                            KeyCode::Char('b') if key.kind == KeyEventKind::Press
+                                && key.modifiers.is_empty() => chat.toggle_sidebar(),
                             KeyCode::Char('s') if key.kind == KeyEventKind::Press
                                 && key.modifiers.is_empty() => chat.stories.open(helper).await?,
                             KeyCode::Up | KeyCode::Char('k') => chat.select_room(-1),
@@ -947,6 +956,7 @@ impl Chat {
             (None, KeyCode::Left) if key.modifiers.is_empty() => {
                 self.clear_message_focus();
                 self.editing = false;
+                self.sidebar_hidden = false;
             }
             (None, KeyCode::Char('s')) => shared_media.stop_voice().await,
             (None, KeyCode::Char('+' | '=')) => shared_media.change_voice_speed(1).await,
@@ -1322,6 +1332,13 @@ impl Chat {
             .as_ref()
             .filter(|request| self.timeline == Some(request.room))
             .map(|request| request.page)
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.sidebar_hidden = !self.sidebar_hidden;
+        if self.sidebar_hidden && self.timeline.is_some() {
+            self.editing = true;
+        }
     }
 
     fn jump_to_latest(&mut self) {
@@ -1804,100 +1821,105 @@ impl Chat {
         let outline = self.appearance.palette(theme_room).outline;
         let [content, footer] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
-        let [rooms, conversation] =
-            Layout::horizontal([Constraint::Percentage(28), Constraint::Percentage(72)])
-                .areas(content);
-        {
-            const SIDEBAR_ITEM_ROWS: u16 = 2;
-            const AVATAR_WIDTH: u16 = 4;
-            let avatars = photos.supports_images() && rooms.width >= 20;
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_secs() as i64);
-            let inner_width = usize::from(rooms.width.saturating_sub(4));
-            let list = List::new(self.rooms.iter().map(|room| {
-                let name = room
-                    .nickname
-                    .as_deref()
-                    .filter(|name| !name.trim().is_empty())
-                    .or_else(|| {
-                        room.user_id
-                            .and_then(|id| self.usernames.get(&id).map(String::as_str))
-                    })
-                    .unwrap_or(&room.title);
-                let time = room
-                    .last_message
-                    .as_deref()
-                    .map(|message| format_relative_time(message.date, now))
-                    .unwrap_or_default();
-                let preview = room
-                    .last_message
-                    .as_deref()
-                    .map(last_message_preview)
-                    .unwrap_or_default();
-                ListItem::new(vec![
-                    sidebar_line(
-                        name,
-                        &time,
-                        room.unread,
-                        inner_width,
-                        avatars,
-                        chrome.accent,
-                    ),
-                    sidebar_preview_line(&preview, inner_width, avatars, room.unread > 0),
-                ])
-            }))
-            .block(
-                Block::bordered()
-                    .style(chrome.panel())
-                    .border_style(chrome.border)
-                    .title(Line::styled(
-                        " Chats ",
-                        Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
-                    )),
-            )
-            .highlight_symbol("› ")
-            .highlight_spacing(HighlightSpacing::Always)
-            .highlight_style(chrome.selection().add_modifier(Modifier::BOLD));
-            frame.render_stateful_widget(list, rooms, &mut self.selected);
-            self.pointer.sidebar = rooms;
-            let visible_items = usize::from(rooms.height.saturating_sub(2) / SIDEBAR_ITEM_ROWS);
-            for (row, room) in self
-                .rooms
-                .iter()
-                .skip(self.selected.offset())
-                .take(visible_items)
-                .enumerate()
+        let conversation = if self.sidebar_hidden {
+            content
+        } else {
+            let [rooms, conversation] =
+                Layout::horizontal([Constraint::Percentage(28), Constraint::Percentage(72)])
+                    .areas(content);
             {
-                let item_y = rooms.y + 1 + row as u16 * SIDEBAR_ITEM_ROWS;
-                let area = Rect::new(
-                    rooms.x + 1,
-                    item_y,
-                    rooms.width.saturating_sub(2),
-                    SIDEBAR_ITEM_ROWS,
-                );
-                self.pointer.targets.push((area, Hit::Room(room.id)));
-                if self
-                    .pointer
-                    .position
-                    .is_some_and(|position| area.contains(position))
-                    && self.selected_room() != Some(room.id)
+                const SIDEBAR_ITEM_ROWS: u16 = 2;
+                const AVATAR_WIDTH: u16 = 4;
+                let avatars = photos.supports_images() && rooms.width >= 20;
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_secs() as i64);
+                let inner_width = usize::from(rooms.width.saturating_sub(4));
+                let list = List::new(self.rooms.iter().map(|room| {
+                    let name = room
+                        .nickname
+                        .as_deref()
+                        .filter(|name| !name.trim().is_empty())
+                        .or_else(|| {
+                            room.user_id
+                                .and_then(|id| self.usernames.get(&id).map(String::as_str))
+                        })
+                        .unwrap_or(&room.title);
+                    let time = room
+                        .last_message
+                        .as_deref()
+                        .map(|message| format_relative_time(message.date, now))
+                        .unwrap_or_default();
+                    let preview = room
+                        .last_message
+                        .as_deref()
+                        .map(last_message_preview)
+                        .unwrap_or_default();
+                    ListItem::new(vec![
+                        sidebar_line(
+                            name,
+                            &time,
+                            room.unread,
+                            inner_width,
+                            avatars,
+                            chrome.accent,
+                        ),
+                        sidebar_preview_line(&preview, inner_width, avatars, room.unread > 0),
+                    ])
+                }))
+                .block(
+                    Block::bordered()
+                        .style(chrome.panel())
+                        .border_style(chrome.border)
+                        .title(Line::styled(
+                            " Chats ",
+                            Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
+                        )),
+                )
+                .highlight_symbol("› ")
+                .highlight_spacing(HighlightSpacing::Always)
+                .highlight_style(chrome.selection().add_modifier(Modifier::BOLD));
+                frame.render_stateful_widget(list, rooms, &mut self.selected);
+                self.pointer.sidebar = rooms;
+                let visible_items = usize::from(rooms.height.saturating_sub(2) / SIDEBAR_ITEM_ROWS);
+                for (row, room) in self
+                    .rooms
+                    .iter()
+                    .skip(self.selected.offset())
+                    .take(visible_items)
+                    .enumerate()
                 {
-                    frame
-                        .buffer_mut()
-                        .set_style(area, Style::new().bg(chrome.selected));
-                }
-                if avatars
-                    && let Some(photo) = room.photo.as_ref().filter(|photo| photo.file_id > 0)
-                {
-                    photos.draw_avatar(
-                        frame,
-                        Rect::new(rooms.x + 3, item_y, AVATAR_WIDTH, SIDEBAR_ITEM_ROWS),
-                        photo.file_id,
+                    let item_y = rooms.y + 1 + row as u16 * SIDEBAR_ITEM_ROWS;
+                    let area = Rect::new(
+                        rooms.x + 1,
+                        item_y,
+                        rooms.width.saturating_sub(2),
+                        SIDEBAR_ITEM_ROWS,
                     );
+                    self.pointer.targets.push((area, Hit::Room(room.id)));
+                    if self
+                        .pointer
+                        .position
+                        .is_some_and(|position| area.contains(position))
+                        && self.selected_room() != Some(room.id)
+                    {
+                        frame
+                            .buffer_mut()
+                            .set_style(area, Style::new().bg(chrome.selected));
+                    }
+                    if avatars
+                        && let Some(photo) = room.photo.as_ref().filter(|photo| photo.file_id > 0)
+                    {
+                        photos.draw_avatar(
+                            frame,
+                            Rect::new(rooms.x + 3, item_y, AVATAR_WIDTH, SIDEBAR_ITEM_ROWS),
+                            photo.file_id,
+                        );
+                    }
                 }
             }
-        }
+            conversation
+        };
 
         let room = self
             .timeline
@@ -2318,7 +2340,7 @@ impl Chat {
         } else if self.editing && has_reply {
             "↑ Messages   Enter Send   Ctrl+V Paste   Ctrl+R Clear reply   Esc Chats"
         } else if self.editing {
-            "↑ Messages   Enter Send   Ctrl+V Paste   ← at start / Esc Chats"
+            "↑ Messages   Enter Send   Ctrl+V Paste   Ctrl+B Sidebar   ← at start / Esc Chats"
         } else if restore.request.is_some() {
             "Checking Messenger PIN…"
         } else if restore_offered {
@@ -3557,5 +3579,61 @@ mod tests {
                 .contains(Modifier::UNDERLINED)
         );
         assert!(same_emoji("❤️", "❤"));
+    }
+
+    #[test]
+    fn toggling_sidebar_expands_conversation_to_full_width_and_restores_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut photos = Photos::new(dir.path().to_path_buf());
+        let mut shared_media = SharedMedia::new(dir.path().to_path_buf());
+        let clipboard = Clipboard::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+
+        let room = Conversation {
+            id: 1,
+            network: Network::Messenger,
+            title: "Alice".into(),
+            kind: ConversationKind::Direct,
+            user_id: Some(2),
+            nickname: None,
+            photo: None,
+            outgoing_bubble_color: None,
+            order: 1,
+            encrypted: false,
+            unread: 0,
+            read_outbox: 0,
+            readers: HashMap::new(),
+            last_message: None,
+        };
+        let mut chat = Chat {
+            rooms: vec![room],
+            timeline: Some(1),
+            ..Chat::default()
+        };
+        chat.selected.select(Some(0));
+
+        terminal
+            .draw(|frame| chat.draw(frame, &mut photos, &mut shared_media, &clipboard))
+            .unwrap();
+        assert!(chat.pointer.sidebar.width > 0);
+        assert!(chat.pointer.timeline.width < 80);
+
+        chat.toggle_sidebar();
+        assert!(chat.sidebar_hidden);
+        assert!(chat.editing);
+        terminal
+            .draw(|frame| chat.draw(frame, &mut photos, &mut shared_media, &clipboard))
+            .unwrap();
+        assert_eq!(chat.pointer.sidebar, Rect::default());
+        assert_eq!(chat.pointer.timeline.width, 80);
+
+        chat.toggle_sidebar();
+        assert!(!chat.sidebar_hidden);
+        terminal
+            .draw(|frame| chat.draw(frame, &mut photos, &mut shared_media, &clipboard))
+            .unwrap();
+        assert!(chat.pointer.sidebar.width > 0);
+        assert!(chat.pointer.timeline.width < 80);
     }
 }
