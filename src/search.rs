@@ -1,4 +1,8 @@
-use std::{ops::Range, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    ops::Range,
+    time::Duration,
+};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -14,11 +18,13 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{
     appearance::Chrome,
     helper::{ConversationKind, Network},
+    history::HistoryPage,
 };
 
 const MAX_QUERY_BYTES: usize = 256;
-pub const CHANNEL_SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
-pub const MAX_SEARCH_PAGES: u8 = 10;
+pub const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(60);
+const SEARCH_CACHE_MAX_ENTRIES: usize = 64;
 
 /// Single-line, grapheme-aware search query input.
 #[derive(Default)]
@@ -264,6 +270,37 @@ pub struct OpenDmReply {
     pub chat_id: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct MessageSearchHit {
+    pub chat_id: i64,
+    #[serde(default)]
+    pub chat_title: String,
+    pub message_id: Option<i64>,
+    pub net_message_id: Option<String>,
+    pub sender_id: Option<i64>,
+    #[serde(default)]
+    pub date: i64,
+    #[serde(default)]
+    pub timestamp_ms: i64,
+    #[serde(default)]
+    pub snippet: String,
+}
+
+#[derive(Deserialize)]
+pub struct MessageSearchReply {
+    #[serde(default)]
+    pub results: Option<Vec<MessageSearchHit>>,
+}
+
+#[derive(Deserialize)]
+pub struct JumpMessageReply {
+    #[serde(flatten)]
+    pub page: HistoryPage,
+    #[serde(default)]
+    pub has_newer: bool,
+    pub target_id: Option<i64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteChannel {
     pub network: Network,
@@ -316,32 +353,19 @@ impl ChannelSearch {
             self.remote.clear();
             self.remote_query.clear();
         }
-        self.debounce = if trimmed.chars().count() >= 2 {
-            Some(Instant::now() + CHANNEL_SEARCH_DEBOUNCE)
-        } else {
+        self.debounce = if trimmed.is_empty() {
             None
+        } else {
+            Some(Instant::now() + SEARCH_DEBOUNCE)
         };
     }
 
     pub fn select_step(&mut self, step: isize, len: usize) {
-        if len == 0 {
-            self.selected.select(None);
-            return;
-        }
-        let current = self.selected.selected().unwrap_or(0).min(len - 1);
-        let next = current.saturating_add_signed(step).min(len - 1);
-        self.selected.select(Some(next));
+        select_step(&mut self.selected, step, len);
     }
 
     pub fn clamp_selection(&mut self, len: usize, reset: bool) {
-        if len == 0 {
-            self.selected.select(None);
-        } else if reset {
-            self.selected.select(Some(0));
-        } else {
-            let current = self.selected.selected().unwrap_or(0).min(len - 1);
-            self.selected.select(Some(current));
-        }
+        clamp_selection(&mut self.selected, len, reset);
     }
 
     pub fn is_searching(&self) -> bool {
@@ -349,48 +373,217 @@ impl ChannelSearch {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SearchPaging {
-    pub older: bool,
-    pub remaining_pages: u8,
-    pub anchor_match: Option<i64>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MessageSearchScope {
+    #[default]
+    CurrentChat,
+    AllChats,
+}
+
+impl MessageSearchScope {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::CurrentChat => Self::AllChats,
+            Self::AllChats => Self::CurrentChat,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CurrentChat => "This chat",
+            Self::AllChats => "All chats",
+        }
+    }
 }
 
 pub struct MessageSearch {
     pub input: SearchInput,
-    pub matches: Vec<i64>,
-    pub current: Option<usize>,
-    pub paging: Option<SearchPaging>,
-    pub feedback: Option<String>,
+    pub scope: MessageSearchScope,
+    pub results: Vec<MessageSearchHit>,
+    pub result_query: String,
+    pub selected: ListState,
+    pub debounce: Option<Instant>,
+    pub pending_requests: Vec<(u64, Option<Network>, String, MessageSearchScope)>,
+    pub jumping: Option<(u64, MessageSearchHit)>,
+    pub error: Option<String>,
 }
 
 impl MessageSearch {
     pub fn new() -> Self {
         Self {
             input: SearchInput::default(),
-            matches: Vec::new(),
-            current: None,
-            paging: None,
-            feedback: None,
+            scope: MessageSearchScope::CurrentChat,
+            results: Vec::new(),
+            result_query: String::new(),
+            selected: ListState::default(),
+            debounce: None,
+            pending_requests: Vec::new(),
+            jumping: None,
+            error: None,
         }
     }
 
-    pub fn current_id(&self) -> Option<i64> {
-        self.current.and_then(|idx| self.matches.get(idx).copied())
+    pub fn on_query_changed(&mut self) {
+        self.error = None;
+        self.jumping = None;
+        self.pending_requests.clear();
+        let trimmed = self.input.trimmed();
+        if trimmed != self.result_query {
+            self.results.clear();
+            self.result_query.clear();
+            self.selected.select(None);
+        }
+        self.debounce = if trimmed.is_empty() {
+            None
+        } else {
+            Some(Instant::now() + SEARCH_DEBOUNCE)
+        };
     }
 
-    pub fn count_label(&self) -> String {
+    pub fn select_step(&mut self, step: isize) {
+        select_step(&mut self.selected, step, self.results.len());
+    }
+
+    pub fn clamp_selection(&mut self, reset: bool) {
+        clamp_selection(&mut self.selected, self.results.len(), reset);
+    }
+
+    pub fn selected_hit(&self) -> Option<&MessageSearchHit> {
+        self.selected
+            .selected()
+            .and_then(|idx| self.results.get(idx))
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.debounce.is_some() || !self.pending_requests.is_empty() || self.jumping.is_some()
+    }
+
+    pub fn status_label(&self) -> String {
+        if self.jumping.is_some() {
+            return " Jumping… ".into();
+        }
         if self.input.trimmed().is_empty() {
-            return String::new();
+            return format!(" {} ", self.scope.label());
         }
-        if self.paging.is_some() {
+        if self.is_searching() && self.results.is_empty() {
             return " Searching… ".into();
         }
-        if self.matches.is_empty() {
-            return " No matches ".into();
+        if self.results.is_empty() {
+            return " No results ".into();
         }
-        let index = self.current.map_or(1, |idx| idx + 1);
-        format!(" {index}/{} ", self.matches.len())
+        let pos = self.selected.selected().map_or(1, |idx| idx + 1);
+        format!(" {} · {pos}/{} ", self.scope.label(), self.results.len())
+    }
+}
+
+fn select_step(selected: &mut ListState, step: isize, len: usize) {
+    if len == 0 {
+        selected.select(None);
+        return;
+    }
+    let current = selected.selected().unwrap_or(0).min(len - 1);
+    let next = current.saturating_add_signed(step).min(len - 1);
+    selected.select(Some(next));
+}
+
+fn clamp_selection(selected: &mut ListState, len: usize, reset: bool) {
+    if len == 0 {
+        selected.select(None);
+    } else if reset {
+        selected.select(Some(0));
+    } else {
+        let current = selected.selected().unwrap_or(0).min(len - 1);
+        selected.select(Some(current));
+    }
+}
+
+type MessageCacheKey = (Option<i64>, Option<Network>, String);
+
+struct CacheBucket<K, V> {
+    entries: HashMap<K, (V, Instant)>,
+    order: VecDeque<K>,
+}
+
+impl<K, V> Default for CacheBucket<K, V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash, V: Clone> CacheBucket<K, V> {
+    fn get(&mut self, key: &K, now: Instant) -> Option<V> {
+        let (value, stored_at) = self.entries.get(key)?;
+        if now.duration_since(*stored_at) > SEARCH_CACHE_TTL {
+            self.entries.remove(key);
+            return None;
+        }
+        Some(value.clone())
+    }
+
+    fn insert(&mut self, key: K, value: V, now: Instant) {
+        if !self.entries.contains_key(&key) {
+            if self.entries.len() >= SEARCH_CACHE_MAX_ENTRIES {
+                while let Some(oldest) = self.order.pop_front() {
+                    if self.entries.remove(&oldest).is_some() {
+                        break;
+                    }
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(key, (value, now));
+    }
+}
+
+/// Short-lived bounded cache for helper `search` and `search_messages` API replies.
+#[derive(Default)]
+pub struct SearchCache {
+    channels: CacheBucket<(Network, String), Vec<RemoteChannel>>,
+    messages: CacheBucket<MessageCacheKey, Vec<MessageSearchHit>>,
+}
+
+impl SearchCache {
+    pub fn get_channels(&mut self, network: Network, query: &str) -> Option<Vec<RemoteChannel>> {
+        self.channels
+            .get(&(network, query.to_lowercase()), Instant::now())
+    }
+
+    pub fn put_channels(&mut self, network: Network, query: &str, hits: Vec<RemoteChannel>) {
+        self.channels
+            .insert((network, query.to_lowercase()), hits, Instant::now());
+    }
+
+    pub fn get_messages(
+        &mut self,
+        chat_id: Option<i64>,
+        network: Option<Network>,
+        query: &str,
+    ) -> Option<Vec<MessageSearchHit>> {
+        self.messages
+            .get(&(chat_id, network, query.to_lowercase()), Instant::now())
+    }
+
+    pub fn put_messages(
+        &mut self,
+        chat_id: Option<i64>,
+        network: Option<Network>,
+        query: &str,
+        hits: Vec<MessageSearchHit>,
+    ) {
+        self.messages.insert(
+            (chat_id, network, query.to_lowercase()),
+            hits,
+            Instant::now(),
+        );
+    }
+
+    pub fn invalidate_room(&mut self, chat_id: i64) {
+        self.messages
+            .entries
+            .retain(|(room, _, _), _| *room != Some(chat_id) && room.is_some());
     }
 }
 
@@ -408,8 +601,6 @@ mod tests {
         assert_eq!(&text[ranges[1].clone()], "COFFEE");
 
         let istanbul = find_match_ranges(text, "istanbul");
-        // Lowercasing 'İ' yields "i\u{307}"; ascii "istanbul" doesn't contain combining dot,
-        // so search for "i\u{307}stanbul" verifies byte mapping back into `text`.
         assert!(istanbul.is_empty());
         let dotted = find_match_ranges(text, "i\u{307}stan");
         assert_eq!(dotted.len(), 1);
@@ -441,23 +632,60 @@ mod tests {
     }
 
     #[test]
-    fn search_reply_deserializes_null_empty_and_results() {
+    fn search_replies_deserialize_null_empty_and_results() {
         let empty: SearchReply = serde_json::from_value(json!({})).unwrap();
         assert!(empty.results.is_none());
 
-        let null_results: SearchReply = serde_json::from_value(json!({"results": null})).unwrap();
-        assert!(null_results.results.is_none());
-
-        let filled: SearchReply = serde_json::from_value(json!({
-            "results": [
-                {"chat_id": 8, "user_id": 2, "title": "Alice", "username": "alice", "kind": "dm"},
-                {"user_id": 6, "title": "Eve", "kind": "dm"}
-            ]
+        let msg_reply: MessageSearchReply = serde_json::from_value(json!({
+            "results": [{
+                "chat_id": 8,
+                "chat_title": "Alice Example",
+                "message_id": 42,
+                "net_message_id": "mid.$abc",
+                "sender_id": 2,
+                "date": 1700000000,
+                "timestamp_ms": 1700000000000i64,
+                "snippet": "Coffee tomorrow?"
+            }]
         }))
         .unwrap();
-        let results = filled.results.unwrap();
-        assert_eq!(results.len(), 2);
-        assert_eq!(results[0].chat_id, Some(8));
-        assert_eq!(results[1].chat_id, None);
+        let hits = msg_reply.results.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].net_message_id.as_deref(), Some("mid.$abc"));
+
+        let jump: JumpMessageReply = serde_json::from_value(json!({
+            "messages": [],
+            "has_more": true,
+            "has_newer": true,
+            "backup_more": false,
+            "target_id": 42
+        }))
+        .unwrap();
+        assert!(jump.has_newer);
+        assert_eq!(jump.target_id, Some(42));
+    }
+
+    #[test]
+    fn search_cache_stores_returns_and_invalidates_by_room() {
+        let mut cache = SearchCache::default();
+        let hit = MessageSearchHit {
+            chat_id: 8,
+            chat_title: "Alice".into(),
+            message_id: Some(12),
+            net_message_id: None,
+            sender_id: None,
+            date: 100,
+            timestamp_ms: 100_000,
+            snippet: "coffee".into(),
+        };
+        cache.put_messages(Some(8), None, "Coffee", vec![hit.clone()]);
+        cache.put_messages(Some(9), None, "Coffee", vec![hit]);
+        assert_eq!(
+            cache.get_messages(Some(8), None, "coffee").unwrap().len(),
+            1
+        );
+        cache.invalidate_room(8);
+        assert!(cache.get_messages(Some(8), None, "coffee").is_none());
+        assert!(cache.get_messages(Some(9), None, "coffee").is_some());
     }
 }

@@ -50,8 +50,9 @@ use crate::{
     links,
     photos::{self, ImageFiles, Photos},
     search::{
-        ChannelMatch, ChannelSearch, MAX_SEARCH_PAGES, MessageSearch, OpenDmReply, RemoteChannel,
-        SearchPaging, SearchReply, contains_ignore_case, find_match_ranges,
+        ChannelMatch, ChannelSearch, JumpMessageReply, MessageSearch, MessageSearchHit,
+        MessageSearchReply, MessageSearchScope, OpenDmReply, RemoteChannel, SearchCache,
+        SearchReply, contains_ignore_case, find_match_ranges,
     },
     settings::{REACTION_KEYS, Settings},
     shared_media::{MediaPreview, SharedMedia},
@@ -261,6 +262,7 @@ struct MessageFocus {
 enum Hit {
     Room(i64),
     SearchRoom(usize),
+    SearchMessage(usize),
     Message(i64),
     ReplyTarget(i64, i64),
     Link(i64, usize),
@@ -272,6 +274,7 @@ enum Hit {
 struct Pointer {
     position: Option<Position>,
     sidebar: Rect,
+    message_search: Rect,
     timeline: Rect,
     targets: Vec<(Rect, Hit)>,
 }
@@ -279,6 +282,7 @@ struct Pointer {
 impl Pointer {
     fn begin_frame(&mut self) {
         self.sidebar = Rect::default();
+        self.message_search = Rect::default();
         self.timeline = Rect::default();
         self.targets.clear();
     }
@@ -323,6 +327,10 @@ struct Chat {
     ready_networks: [bool; 2],
     channel_search: Option<ChannelSearch>,
     message_search: Option<MessageSearch>,
+    search_cache: SearchCache,
+    last_message_hits: Vec<MessageSearchHit>,
+    last_message_hit_index: usize,
+    last_message_query: String,
     editing: bool,
     sidebar_hidden: bool,
 }
@@ -447,7 +455,7 @@ async fn run(
         let mut open_room = false;
         let photo_deadline = photos.deadline();
         let media_deadline = shared_media.deadline();
-        let search_deadline = chat.channel_search_deadline();
+        let search_deadline = chat.search_deadline();
         tokio::select! {
             (room, pasted) = clipboard.finished() => {
                 if chat.timeline == Some(room) && chat.editing && chat.message_focus.is_none()
@@ -466,7 +474,7 @@ async fn run(
             () = shared_media.player_event() => {},
             () = wait_for_deadline(photo_deadline) => photos.fail_download(),
             () = wait_for_deadline(media_deadline) => shared_media.timeout(helper).await?,
-            () = wait_for_deadline(search_deadline) => chat.dispatch_channel_search(helper).await?,
+            () = wait_for_deadline(search_deadline) => chat.dispatch_pending_search(helper).await?,
             event = keys.next() => match event.transpose()? {
                 Some(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -511,7 +519,7 @@ async fn run(
                             open_room = true;
                         }
                     } else if chat.message_search.is_some() {
-                        chat.message_search_key(key);
+                        chat.message_search_key(key, helper).await?;
                     } else if chat.message_focus.is_some() {
                         chat.message_key(key, helper, &mut shared_media).await?;
                     } else if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
@@ -608,7 +616,7 @@ async fn run(
                     chat.paste_channel_search(&text);
                 }
                 Some(Event::Paste(text)) if chat.message_search.is_some() => {
-                    chat.paste_message_search(&text);
+                    chat.paste_message_search(&text, helper).await?;
                 }
                 Some(Event::Paste(text)) if chat.message_focus.as_ref().is_some_and(|focus| focus.action == Some(MessageAction::CustomReaction)) => {
                     let emoji = text.trim();
@@ -817,6 +825,12 @@ impl Chat {
                     }
                     return Ok(MouseUpdate::Redraw);
                 }
+                if self.pointer.message_search.contains(position) {
+                    if let Some(search) = &mut self.message_search {
+                        search.select_step(if older { -1 } else { 1 });
+                    }
+                    return Ok(MouseUpdate::Redraw);
+                }
                 if self.pointer.timeline.contains(position) {
                     self.clear_message_focus();
                     self.history
@@ -829,6 +843,18 @@ impl Chat {
                     if self.activate_channel_match(index, helper).await? {
                         self.clear_message_focus();
                         return Ok(MouseUpdate::OpenRoom);
+                    }
+                    return Ok(MouseUpdate::Redraw);
+                }
+                Some(Hit::SearchMessage(index)) => {
+                    if let Some(hit) = self
+                        .message_search
+                        .as_ref()
+                        .and_then(|search| search.results.get(index))
+                        .cloned()
+                    {
+                        self.record_saved_search_hits(index);
+                        self.jump_to_search_hit(hit, helper).await?;
                     }
                     return Ok(MouseUpdate::Redraw);
                 }
@@ -1048,6 +1074,15 @@ impl Chat {
                 if pressed && !waiting_for_page && key.modifiers.is_empty() =>
             {
                 self.open_message_search();
+            }
+            (None, KeyCode::Char(ch @ ('n' | 'N')))
+                if pressed
+                    && !waiting_for_page
+                    && !key.modifiers.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) =>
+            {
+                self.step_saved_search_hit(ch == 'N', helper).await?;
             }
             (None, KeyCode::Enter) if pressed && !waiting_for_page => {
                 let first = self.message_actions(id)[0];
@@ -1629,10 +1664,77 @@ impl Chat {
         }
     }
 
-    fn channel_search_deadline(&self) -> Option<Instant> {
-        self.channel_search
+    fn search_deadline(&self) -> Option<Instant> {
+        let channel = self
+            .channel_search
+            .as_ref()
+            .and_then(|search| search.debounce);
+        let message = self
+            .message_search
+            .as_ref()
+            .and_then(|search| search.debounce);
+        match (channel, message) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    async fn dispatch_pending_search(&mut self, helper: &mut Helper) -> io::Result<()> {
+        let now = Instant::now();
+        let due_channel = self
+            .channel_search
             .as_ref()
             .and_then(|search| search.debounce)
+            .is_some_and(|deadline| deadline <= now);
+        if due_channel {
+            self.dispatch_channel_search(helper).await?;
+        }
+        let due_message = self
+            .message_search
+            .as_ref()
+            .and_then(|search| search.debounce)
+            .is_some_and(|deadline| deadline <= now);
+        if due_message {
+            self.dispatch_message_search(helper).await?;
+        }
+        Ok(())
+    }
+
+    fn apply_cached_channel_search(&mut self) {
+        let Some(query) = self
+            .channel_search
+            .as_ref()
+            .map(|search| search.input.trimmed().to_owned())
+        else {
+            return;
+        };
+        if query.is_empty() {
+            return;
+        }
+        let mut combined = Vec::new();
+        let mut all_cached = false;
+        let mut any_ready = false;
+        for (index, network) in [(0, Network::Messenger), (1, Network::Instagram)] {
+            if !self.ready_networks[index] {
+                continue;
+            }
+            any_ready = true;
+            if let Some(hits) = self.search_cache.get_channels(network, &query) {
+                combined.extend(hits);
+                all_cached = true;
+            } else {
+                all_cached = false;
+                break;
+            }
+        }
+        if any_ready
+            && all_cached
+            && let Some(search) = &mut self.channel_search
+        {
+            search.remote = combined;
+            search.remote_query = query;
+            search.debounce = None;
+        }
     }
 
     async fn dispatch_channel_search(&mut self, helper: &mut Helper) -> io::Result<()> {
@@ -1645,7 +1747,7 @@ impl Chat {
             search.error = None;
             search.pending_requests.clear();
             let query = search.input.trimmed().to_owned();
-            if query.chars().count() < 2 {
+            if query.is_empty() {
                 search.remote_query.clear();
                 return Ok(());
             }
@@ -1653,8 +1755,14 @@ impl Chat {
             query
         };
         let mut sent = Vec::new();
+        let mut cached_hits = Vec::new();
         for (index, network) in [(0, Network::Messenger), (1, Network::Instagram)] {
-            if self.ready_networks[index] {
+            if !self.ready_networks[index] {
+                continue;
+            }
+            if let Some(hits) = self.search_cache.get_channels(network, &query) {
+                cached_hits.extend(hits);
+            } else {
                 let id = helper
                     .request("search", json!({"network": network.name(), "query": query}))
                     .await?;
@@ -1664,8 +1772,10 @@ impl Chat {
         if let Some(search) = &mut self.channel_search
             && search.input.trimmed() == query
         {
+            search.remote = cached_hits;
             search.pending_requests = sent;
         }
+        self.clamp_channel_search_selection(false);
         Ok(())
     }
 
@@ -1777,14 +1887,24 @@ impl Chat {
                 Ok(false)
             }
             KeyCode::Enter if pressed => {
-                let (busy, selected) = match &self.channel_search {
+                let (busy, needs_dispatch, selected) = match &self.channel_search {
                     Some(search) => (
                         search.opening_dm.is_some(),
+                        search.debounce.is_some()
+                            && !search.input.trimmed().is_empty()
+                            && matches_len == 0,
                         search.selected.selected().unwrap_or(0),
                     ),
                     None => return Ok(false),
                 };
-                if busy || matches_len == 0 {
+                if busy {
+                    return Ok(false);
+                }
+                if needs_dispatch {
+                    self.dispatch_channel_search(helper).await?;
+                    return Ok(false);
+                }
+                if matches_len == 0 {
                     return Ok(false);
                 }
                 self.activate_channel_match(selected, helper).await
@@ -1798,6 +1918,7 @@ impl Chat {
                     if let Some(search) = &mut self.channel_search {
                         search.on_query_changed();
                     }
+                    self.apply_cached_channel_search();
                     self.clamp_channel_search_selection(true);
                 }
                 Ok(false)
@@ -1814,80 +1935,210 @@ impl Chat {
             if let Some(search) = &mut self.channel_search {
                 search.on_query_changed();
             }
+            self.apply_cached_channel_search();
             self.clamp_channel_search_selection(true);
         }
     }
 
     fn handle_search_reply(&mut self, reply: &helper::Reply) -> Option<bool> {
-        let search = self.channel_search.as_mut()?;
-        if let Some((req_id, _)) = &search.opening_dm
-            && *req_id == reply.id
-        {
-            let (_, remote) = search.opening_dm.take().expect("matched open_dm");
-            if let Some(error) = &reply.error {
-                search.error = Some(clean(&error.message, 180, false));
+        if let Some(search) = &mut self.channel_search {
+            if let Some((req_id, _)) = &search.opening_dm
+                && *req_id == reply.id
+            {
+                let (_, remote) = search.opening_dm.take().expect("matched open_dm");
+                if let Some(error) = &reply.error {
+                    search.error = Some(clean(&error.message, 180, false));
+                    return Some(false);
+                }
+                if let Some(OpenDmReply { chat_id }) = reply
+                    .result
+                    .clone()
+                    .and_then(|result| serde_json::from_value(result).ok())
+                {
+                    self.insert_remote_room(chat_id, &remote);
+                    self.channel_search = None;
+                    return Some(true);
+                }
+                search.error = Some("Helper did not return a chat ID".into());
                 return Some(false);
             }
-            if let Some(OpenDmReply { chat_id }) = reply
+            if let Some(pos) = search
+                .pending_requests
+                .iter()
+                .position(|(id, _, _)| *id == reply.id)
+            {
+                let (_, network, req_query) = search.pending_requests.remove(pos);
+                if search.input.trimmed() != req_query {
+                    return Some(false);
+                }
+                if let Some(error) = &reply.error {
+                    if search.remote.is_empty() && search.pending_requests.is_empty() {
+                        search.error = Some(clean(&error.message, 180, false));
+                    }
+                    return Some(false);
+                }
+                let Some(parsed) = reply
+                    .result
+                    .clone()
+                    .and_then(|result| serde_json::from_value::<SearchReply>(result).ok())
+                else {
+                    return Some(false);
+                };
+                let mut network_hits = Vec::new();
+                for hit in parsed.results.unwrap_or_default() {
+                    let title = clean(&hit.title, 255, false);
+                    if title.is_empty() {
+                        continue;
+                    }
+                    let username = hit
+                        .username
+                        .as_deref()
+                        .map(|name| clean(name, 255, false))
+                        .filter(|name| !name.is_empty());
+                    let channel = RemoteChannel {
+                        network,
+                        chat_id: hit.chat_id,
+                        user_id: hit.user_id,
+                        title,
+                        username,
+                        kind: hit.kind,
+                    };
+                    network_hits.push(channel.clone());
+                    let duplicate = search.remote.iter().any(|existing| {
+                        existing.network == network
+                            && ((hit.chat_id.is_some() && existing.chat_id == hit.chat_id)
+                                || (hit.user_id.is_some() && existing.user_id == hit.user_id))
+                    });
+                    if !duplicate {
+                        search.remote.push(channel);
+                    }
+                }
+                self.search_cache
+                    .put_channels(network, &req_query, network_hits);
+                self.clamp_channel_search_selection(false);
+                return Some(false);
+            }
+        }
+
+        let search = self.message_search.as_mut()?;
+        if let Some((req_id, _)) = &search.jumping
+            && *req_id == reply.id
+        {
+            let (_, hit) = search.jumping.take().expect("matched jump_message");
+            if let Some(error) = &reply.error {
+                search.error = Some(if error.code == "unknown_method" {
+                    "Update tuimeta-helper with ./build-helper.sh for message jumping".into()
+                } else {
+                    clean(&error.message, 180, false)
+                });
+                return Some(false);
+            }
+            let Some(jump) = reply
                 .result
                 .clone()
-                .and_then(|result| serde_json::from_value(result).ok())
-            {
-                self.insert_remote_room(chat_id, &remote);
-                self.channel_search = None;
-                return Some(true);
+                .and_then(|result| serde_json::from_value::<JumpMessageReply>(result).ok())
+            else {
+                search.error = Some("Helper returned an invalid jump response".into());
+                return Some(false);
+            };
+            let target_id = jump.target_id.or(hit.message_id);
+            if self.timeline != Some(hit.chat_id) {
+                if !self.rooms.iter().any(|room| room.id == hit.chat_id) {
+                    self.rooms.push(Conversation {
+                        id: hit.chat_id,
+                        network: Network::Messenger,
+                        title: if hit.chat_title.is_empty() {
+                            "Conversation".into()
+                        } else {
+                            clean(&hit.chat_title, 255, false)
+                        },
+                        kind: ConversationKind::Other,
+                        user_id: None,
+                        nickname: None,
+                        photo: None,
+                        outgoing_bubble_color: None,
+                        order: 0,
+                        encrypted: false,
+                        unread: 0,
+                        read_outbox: 0,
+                        readers: HashMap::new(),
+                        last_message: None,
+                    });
+                }
+                if let Some(pos) = self.rooms.iter().position(|room| room.id == hit.chat_id) {
+                    self.selected.select(Some(pos));
+                }
+                self.set_timeline(Some(hit.chat_id));
             }
-            search.error = Some("Helper did not return a chat ID".into());
+            self.history_request = None;
+            self.history
+                .accept_around_page(hit.chat_id, jump.page, jump.has_newer);
+            self.message_search = None;
+            self.editing = true;
+            if let Some(id) = target_id.filter(|id| self.history.messages.contains_key(id)) {
+                self.focus_message(id);
+            } else if !self.history.messages.is_empty() {
+                self.focus_visible_message();
+            }
             return Some(false);
         }
+
         let pos = search
             .pending_requests
             .iter()
-            .position(|(id, _, _)| *id == reply.id)?;
-        let (_, network, req_query) = search.pending_requests.remove(pos);
-        if search.input.trimmed() != req_query {
+            .position(|(id, _, _, _)| *id == reply.id)?;
+        let (_, req_network, req_query, req_scope) = search.pending_requests.remove(pos);
+        if search.input.trimmed() != req_query || search.scope != req_scope {
             return Some(false);
         }
         if let Some(error) = &reply.error {
-            if search.remote.is_empty() && search.pending_requests.is_empty() {
-                search.error = Some(clean(&error.message, 180, false));
+            if search.results.is_empty() && search.pending_requests.is_empty() {
+                search.error = Some(if error.code == "unknown_method" {
+                    "Update tuimeta-helper with ./build-helper.sh for API message search".into()
+                } else {
+                    clean(&error.message, 180, false)
+                });
             }
             return Some(false);
         }
         let Some(parsed) = reply
             .result
             .clone()
-            .and_then(|result| serde_json::from_value::<SearchReply>(result).ok())
+            .and_then(|result| serde_json::from_value::<MessageSearchReply>(result).ok())
         else {
             return Some(false);
         };
-        for hit in parsed.results.unwrap_or_default() {
-            let title = clean(&hit.title, 255, false);
-            if title.is_empty() {
-                continue;
+        let mut bucket_hits = Vec::new();
+        for mut hit in parsed.results.unwrap_or_default() {
+            hit.chat_title = clean(&hit.chat_title, 255, false);
+            hit.snippet = clean(&hit.snippet, 255, false);
+            if hit.snippet.is_empty() {
+                hit.snippet = req_query.clone();
             }
-            let username = hit
-                .username
-                .as_deref()
-                .map(|name| clean(name, 255, false))
-                .filter(|name| !name.is_empty());
-            let duplicate = search.remote.iter().any(|existing| {
-                existing.network == network
-                    && ((hit.chat_id.is_some() && existing.chat_id == hit.chat_id)
-                        || (hit.user_id.is_some() && existing.user_id == hit.user_id))
+            bucket_hits.push(hit.clone());
+            let duplicate = search.results.iter().any(|existing| {
+                existing.chat_id == hit.chat_id
+                    && ((hit.message_id.is_some() && existing.message_id == hit.message_id)
+                        || (hit.net_message_id.is_some()
+                            && existing.net_message_id == hit.net_message_id))
             });
             if !duplicate {
-                search.remote.push(RemoteChannel {
-                    network,
-                    chat_id: hit.chat_id,
-                    user_id: hit.user_id,
-                    title,
-                    username,
-                    kind: hit.kind,
-                });
+                search.results.push(hit);
             }
         }
-        self.clamp_channel_search_selection(false);
+        search.results.sort_by_key(|hit| {
+            Reverse((
+                hit.timestamp_ms,
+                hit.date,
+                hit.message_id.unwrap_or_default(),
+            ))
+        });
+        let chat_id = (req_scope == MessageSearchScope::CurrentChat)
+            .then_some(self.timeline)
+            .flatten();
+        self.search_cache
+            .put_messages(chat_id, req_network, &req_query, bucket_hits);
+        search.clamp_selection(true);
         Some(false)
     }
 
@@ -1896,146 +2147,279 @@ impl Chat {
             .as_ref()
             .map(|search| search.input.trimmed())
             .filter(|query| !query.is_empty())
-    }
-
-    fn message_matches_query(
-        &self,
-        message: &Message,
-        kind: ConversationKind,
-        query: &str,
-    ) -> bool {
-        if !selectable(message) || query.is_empty() {
-            return false;
-        }
-        let preview = MediaPreview::from_message(message);
-        if contains_ignore_case(visible_text(message, preview), query)
-            || message
-                .unsupported
-                .as_deref()
-                .is_some_and(|text| contains_ignore_case(text, query))
-            || message.link_preview.as_ref().is_some_and(|link| {
-                contains_ignore_case(&link.title, query) || contains_ignore_case(&link.url, query)
+            .or_else(|| {
+                (!self.last_message_query.is_empty() && self.message_focus.is_some())
+                    .then_some(self.last_message_query.as_str())
             })
-            || message
-                .reply_to
-                .as_ref()
-                .is_some_and(|reply| contains_ignore_case(&reply.text, query))
-        {
-            return true;
-        }
-        kind != ConversationKind::Direct && contains_ignore_case(self.sender_name(message), query)
     }
 
-    fn find_message_matches(&self, query: &str) -> Vec<i64> {
-        if query.is_empty() {
-            return Vec::new();
-        }
-        let kind = self
-            .current_room()
-            .map_or(ConversationKind::Direct, |room| room.kind);
-        self.history
-            .messages
-            .values()
-            .rev()
-            .filter(|message| self.message_matches_query(message, kind, query))
-            .map(|message| message.id)
-            .collect()
-    }
-
-    fn refresh_message_search(&mut self, preferred_id: Option<i64>) {
-        let Some(query) = self
+    fn apply_cached_message_search(&mut self) {
+        let Some((query, scope)) = self
             .message_search
             .as_ref()
-            .map(|search| search.input.trimmed().to_owned())
+            .map(|search| (search.input.trimmed().to_owned(), search.scope))
         else {
             return;
         };
-        let matches = self.find_message_matches(&query);
-        if let Some(search) = &mut self.message_search {
-            search.current = preferred_id
-                .and_then(|id| matches.iter().position(|&matched| matched == id))
-                .or_else(|| (!matches.is_empty()).then_some(0));
-            search.matches = matches;
+        if query.is_empty() {
+            return;
+        }
+        match scope {
+            MessageSearchScope::CurrentChat => {
+                let Some(room) = self.timeline else {
+                    return;
+                };
+                if let Some(hits) = self.search_cache.get_messages(Some(room), None, &query)
+                    && let Some(search) = &mut self.message_search
+                {
+                    search.results = hits;
+                    search.result_query = query;
+                    search.debounce = None;
+                    search.clamp_selection(true);
+                }
+            }
+            MessageSearchScope::AllChats => {
+                let mut combined = Vec::new();
+                let mut all_cached = false;
+                let mut any_ready = false;
+                for (index, network) in [(0, Network::Messenger), (1, Network::Instagram)] {
+                    if !self.ready_networks[index] {
+                        continue;
+                    }
+                    any_ready = true;
+                    if let Some(hits) = self.search_cache.get_messages(None, Some(network), &query)
+                    {
+                        combined.extend(hits);
+                        all_cached = true;
+                    } else {
+                        all_cached = false;
+                        break;
+                    }
+                }
+                if any_ready
+                    && all_cached
+                    && let Some(search) = &mut self.message_search
+                {
+                    combined.sort_by_key(|hit| {
+                        Reverse((
+                            hit.timestamp_ms,
+                            hit.date,
+                            hit.message_id.unwrap_or_default(),
+                        ))
+                    });
+                    search.results = combined;
+                    search.result_query = query;
+                    search.debounce = None;
+                    search.clamp_selection(true);
+                }
+            }
         }
     }
 
-    fn step_message_search(&mut self, older: bool) {
-        let Some(search) = &self.message_search else {
-            return;
-        };
-        if search.input.trimmed().is_empty() || search.paging.is_some() {
-            return;
-        }
-        let anchor_match = search.current_id();
-        let next_loaded = match (older, search.current, search.matches.len()) {
-            (true, Some(idx), len) if idx + 1 < len => Some(idx + 1),
-            (true, None, len) if len > 0 => Some(0),
-            (false, Some(idx), _) if idx > 0 => Some(idx - 1),
-            _ => None,
-        };
-        if let Some(idx) = next_loaded {
-            if let Some(search) = &mut self.message_search {
-                search.current = Some(idx);
-                search.feedback = None;
+    async fn dispatch_message_search(&mut self, helper: &mut Helper) -> io::Result<()> {
+        let (query, scope) = {
+            let Some(search) = &mut self.message_search else {
+                return Ok(());
+            };
+            search.debounce = None;
+            search.results.clear();
+            search.error = None;
+            search.pending_requests.clear();
+            search.selected.select(None);
+            let query = search.input.trimmed().to_owned();
+            if query.is_empty() {
+                search.result_query.clear();
+                return Ok(());
             }
-            return;
-        }
-        let can_page = if older {
-            self.history.has_older()
-        } else {
-            self.history.has_newer()
+            search.result_query = query.clone();
+            (query, search.scope)
         };
-        if can_page
-            && self
-                .history
-                .request_more(older, self.history_request.is_some())
+        let mut sent = Vec::new();
+        let mut cached_hits = Vec::new();
+        match scope {
+            MessageSearchScope::CurrentChat => {
+                let Some(room) = self.timeline else {
+                    return Ok(());
+                };
+                if let Some(hits) = self.search_cache.get_messages(Some(room), None, &query) {
+                    if let Some(search) = &mut self.message_search {
+                        search.results = hits;
+                        search.clamp_selection(true);
+                    }
+                    return Ok(());
+                }
+                let id = helper
+                    .request("search_messages", json!({"chat_id": room, "query": query}))
+                    .await?;
+                sent.push((id, None, query.clone(), scope));
+            }
+            MessageSearchScope::AllChats => {
+                for (index, network) in [(0, Network::Messenger), (1, Network::Instagram)] {
+                    if !self.ready_networks[index] {
+                        continue;
+                    }
+                    if let Some(hits) = self.search_cache.get_messages(None, Some(network), &query)
+                    {
+                        cached_hits.extend(hits);
+                    } else {
+                        let id = helper
+                            .request(
+                                "search_messages",
+                                json!({"network": network.name(), "query": query}),
+                            )
+                            .await?;
+                        sent.push((id, Some(network), query.clone(), scope));
+                    }
+                }
+            }
+        }
+        if let Some(search) = &mut self.message_search
+            && search.input.trimmed() == query
+            && search.scope == scope
         {
-            if let Some(search) = &mut self.message_search {
-                search.paging = Some(SearchPaging {
-                    older,
-                    remaining_pages: MAX_SEARCH_PAGES,
-                    anchor_match,
-                });
-                search.feedback = None;
-            }
-            return;
+            cached_hits.sort_by_key(|hit| {
+                Reverse((
+                    hit.timestamp_ms,
+                    hit.date,
+                    hit.message_id.unwrap_or_default(),
+                ))
+            });
+            search.results = cached_hits;
+            search.pending_requests = sent;
+            search.clamp_selection(true);
         }
-        if let Some(search) = &mut self.message_search {
-            if search.matches.is_empty() {
-                search.feedback = Some("No matches in conversation".into());
-            } else {
-                search.current = Some(if older { 0 } else { search.matches.len() - 1 });
-                search.feedback = None;
-            }
+        Ok(())
+    }
+
+    fn record_saved_search_hits(&mut self, index: usize) {
+        if let Some(search) = &self.message_search {
+            self.last_message_hits = search.results.clone();
+            self.last_message_hit_index = index;
+            self.last_message_query = search.input.trimmed().to_owned();
         }
     }
 
-    fn message_search_key(&mut self, key: KeyEvent) {
+    async fn jump_to_search_hit(
+        &mut self,
+        hit: MessageSearchHit,
+        helper: &mut Helper,
+    ) -> io::Result<()> {
+        if self.timeline == Some(hit.chat_id)
+            && let Some(id) = hit
+                .message_id
+                .filter(|id| self.history.messages.contains_key(id))
+        {
+            self.message_search = None;
+            self.editing = true;
+            self.focus_message(id);
+            return Ok(());
+        }
+        let id = helper
+            .request(
+                "jump_message",
+                json!({
+                    "chat_id": hit.chat_id,
+                    "message_id": hit.message_id,
+                    "net_message_id": hit.net_message_id,
+                    "timestamp_ms": hit.timestamp_ms,
+                    "limit": 24,
+                }),
+            )
+            .await?;
+        if let Some(search) = &mut self.message_search {
+            search.jumping = Some((id, hit));
+            search.error = None;
+        } else {
+            let mut search = MessageSearch::new();
+            search.input.paste(&self.last_message_query);
+            search.results = self.last_message_hits.clone();
+            search.selected.select(Some(self.last_message_hit_index));
+            search.jumping = Some((id, hit));
+            self.message_search = Some(search);
+        }
+        Ok(())
+    }
+
+    async fn step_saved_search_hit(
+        &mut self,
+        previous: bool,
+        helper: &mut Helper,
+    ) -> io::Result<()> {
+        if self.last_message_hits.is_empty() {
+            return Ok(());
+        }
+        let count = self.last_message_hits.len();
+        self.last_message_hit_index = if previous {
+            (self.last_message_hit_index + count - 1) % count
+        } else {
+            (self.last_message_hit_index + 1) % count
+        };
+        let hit = self.last_message_hits[self.last_message_hit_index].clone();
+        self.jump_to_search_hit(hit, helper).await
+    }
+
+    async fn message_search_key(&mut self, key: KeyEvent, helper: &mut Helper) -> io::Result<()> {
         let pressed = key.kind == KeyEventKind::Press;
         match key.code {
             KeyCode::Esc => {
                 self.message_search = None;
                 self.history.stop_focusing_message();
             }
-            KeyCode::Up => self.step_message_search(true),
-            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.step_message_search(true);
-            }
-            KeyCode::Down => self.step_message_search(false),
-            KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.step_message_search(false);
-            }
-            KeyCode::Enter if pressed => {
-                if let Some(id) = self
+            KeyCode::Tab if pressed && key.modifiers.is_empty() => {
+                if let Some(search) = &mut self.message_search {
+                    search.scope = search.scope.toggle();
+                    search.on_query_changed();
+                }
+                self.apply_cached_message_search();
+                if self
                     .message_search
                     .as_ref()
-                    .and_then(MessageSearch::current_id)
+                    .is_some_and(|search| search.debounce.is_some())
                 {
-                    self.message_search = None;
-                    self.editing = true;
-                    self.focus_message(id);
-                } else if self.active_search_query().is_some() && self.history.has_older() {
-                    self.step_message_search(true);
+                    self.dispatch_message_search(helper).await?;
+                }
+            }
+            KeyCode::Up => {
+                if let Some(search) = &mut self.message_search {
+                    search.select_step(-1);
+                }
+            }
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(search) = &mut self.message_search {
+                    search.select_step(-1);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(search) = &mut self.message_search {
+                    search.select_step(1);
+                }
+            }
+            KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(search) = &mut self.message_search {
+                    search.select_step(1);
+                }
+            }
+            KeyCode::Enter if pressed => {
+                let (busy, needs_dispatch, selected_idx, selected_hit) = match &self.message_search
+                {
+                    Some(search) => (
+                        search.jumping.is_some(),
+                        !search.input.trimmed().is_empty()
+                            && (search.debounce.is_some()
+                                || search.result_query != search.input.trimmed()),
+                        search.selected.selected().unwrap_or(0),
+                        search.selected_hit().cloned(),
+                    ),
+                    None => return Ok(()),
+                };
+                if busy {
+                    return Ok(());
+                }
+                if needs_dispatch {
+                    self.dispatch_message_search(helper).await?;
+                } else if let Some(hit) = selected_hit {
+                    self.record_saved_search_hits(selected_idx);
+                    self.jump_to_search_hit(hit, helper).await?;
                 }
             }
             _ => {
@@ -2045,27 +2429,28 @@ impl Chat {
                     .is_some_and(|search| search.input.edit(key));
                 if changed {
                     if let Some(search) = &mut self.message_search {
-                        search.paging = None;
-                        search.feedback = None;
+                        search.on_query_changed();
                     }
-                    self.refresh_message_search(None);
+                    self.apply_cached_message_search();
                 }
             }
         }
+        Ok(())
     }
 
-    fn paste_message_search(&mut self, text: &str) {
+    async fn paste_message_search(&mut self, text: &str, helper: &mut Helper) -> io::Result<()> {
         let changed = self
             .message_search
             .as_mut()
             .is_some_and(|search| search.input.paste(text));
         if changed {
             if let Some(search) = &mut self.message_search {
-                search.paging = None;
-                search.feedback = None;
+                search.on_query_changed();
             }
-            self.refresh_message_search(None);
+            self.apply_cached_message_search();
         }
+        let _ = helper;
+        Ok(())
     }
 
     fn jump_to_latest(&mut self) {
@@ -2153,10 +2538,11 @@ impl Chat {
                                 .is_some_and(|reply| reply.sender_id == Some(user.id))
                     });
             }
-            helper::Event::Message { message }
-                if message.state == MessageState::Sent
-                    && Some(message.chat_id) == self.timeline =>
-            {
+            helper::Event::Message { message } if message.state == MessageState::Sent => {
+                self.search_cache.invalidate_room(message.chat_id);
+                if Some(message.chat_id) != self.timeline {
+                    return false;
+                }
                 if self.history.is_new_incoming(&message)
                     && self.message_search.is_none()
                     && (self.message_focus.is_none() || self.history.is_scrolled_up())
@@ -2170,15 +2556,7 @@ impl Chat {
                     }
                     self.history.jump_to_latest(false);
                 }
-                let inserted = self.history.insert_live(message);
-                if inserted && self.message_search.is_some() {
-                    let prev_id = self
-                        .message_search
-                        .as_ref()
-                        .and_then(MessageSearch::current_id);
-                    self.refresh_message_search(prev_id);
-                }
-                return inserted;
+                return self.history.insert_live(message);
             }
             helper::Event::MessageFailed {
                 chat_id,
@@ -2196,7 +2574,11 @@ impl Chat {
             helper::Event::MessageDeleted {
                 chat_id,
                 message_ids,
-            } if Some(chat_id) == self.timeline => {
+            } => {
+                self.search_cache.invalidate_room(chat_id);
+                if Some(chat_id) != self.timeline {
+                    return false;
+                }
                 let loading = self.pending_page().is_some();
                 if self
                     .message_focus
@@ -2205,14 +2587,7 @@ impl Chat {
                 {
                     self.clear_message_focus();
                 }
-                let prev_id = self
-                    .message_search
-                    .as_ref()
-                    .and_then(MessageSearch::current_id);
                 self.history.delete(message_ids, loading);
-                if self.message_search.is_some() {
-                    self.refresh_message_search(prev_id);
-                }
             }
             helper::Event::Error { message } => {
                 self.status = clean(&message, 255, false);
@@ -2306,65 +2681,6 @@ impl Chat {
                 self.message_focus = Some(focus);
             }
         }
-        if self.message_search.is_some() {
-            let query = self
-                .message_search
-                .as_ref()
-                .map(|search| search.input.trimmed().to_owned())
-                .unwrap_or_default();
-            let matches = self.find_message_matches(&query);
-            let paging = self
-                .message_search
-                .as_mut()
-                .and_then(|search| search.paging.take());
-            if let Some(mut paging) = paging {
-                let found = match (paging.older, paging.anchor_match) {
-                    (true, Some(anchor)) => matches.iter().position(|&id| id < anchor),
-                    (true, None) => (!matches.is_empty()).then_some(0),
-                    (false, Some(anchor)) => matches.iter().rposition(|&id| id > anchor),
-                    (false, None) => (!matches.is_empty()).then_some(matches.len() - 1),
-                };
-                if let Some(index) = found {
-                    if let Some(search) = &mut self.message_search {
-                        search.matches = matches;
-                        search.current = Some(index);
-                        search.feedback = None;
-                    }
-                } else if self.history.error.is_none()
-                    && paging.remaining_pages > 0
-                    && self.history.request_more(paging.older, false)
-                {
-                    paging.remaining_pages -= 1;
-                    if let Some(search) = &mut self.message_search {
-                        search.matches = matches;
-                        search.paging = Some(paging);
-                    }
-                } else {
-                    let anchor = paging.anchor_match;
-                    if let Some(search) = &mut self.message_search {
-                        search.matches = matches;
-                        search.current = anchor
-                            .and_then(|id| search.matches.iter().position(|&m| m == id))
-                            .or_else(|| (!search.matches.is_empty()).then_some(0));
-                        if self.history.error.is_none() {
-                            search.feedback = Some(if paging.remaining_pages == 0 {
-                                "Reached search history limit".into()
-                            } else if paging.older {
-                                "No older matches found".into()
-                            } else {
-                                "No newer matches found".into()
-                            });
-                        }
-                    }
-                }
-            } else {
-                let prev_id = self
-                    .message_search
-                    .as_ref()
-                    .and_then(MessageSearch::current_id);
-                self.refresh_message_search(prev_id);
-            }
-        }
     }
 
     async fn send_draft(&mut self, room: i64, helper: &mut Helper) -> io::Result<()> {
@@ -2424,6 +2740,7 @@ impl Chat {
                 self.composers.remove(&chat_id);
             }
         }
+        self.search_cache.invalidate_room(chat_id);
         if Some(chat_id) == self.timeline {
             self.history.insert_live(message);
         }
@@ -2796,8 +3113,7 @@ impl Chat {
             .and_then(|id| self.rooms.iter().find(|room| room.id == id));
         let composer = room.and_then(|room| self.composers.get(&room.id));
         let has_reply = composer.is_some_and(|composer| composer.reply_to.is_some());
-        let restore = &self.history_restore;
-        let composer_height = if restore.pin.is_some() {
+        let composer_height = if self.history_restore.pin.is_some() {
             conversation.height.min(3)
         } else if room.is_some() && conversation.height >= 6 {
             let wanted = 3
@@ -2807,10 +3123,19 @@ impl Chat {
         } else {
             0
         };
-        let search_height = if self.message_search.is_some() && conversation.height >= 9 {
-            3
-        } else if self.message_search.is_some() && conversation.height >= 4 {
-            1
+        let search_height = if let Some(search) = &self.message_search {
+            let show_list =
+                conversation.height >= 14 && (!search.results.is_empty() || search.error.is_some());
+            if show_list {
+                let list_rows = search.results.len().clamp(1, 5) as u16 + 2;
+                3 + list_rows
+            } else if conversation.height >= 9 {
+                3
+            } else if conversation.height >= 4 {
+                1
+            } else {
+                0
+            }
         } else {
             0
         };
@@ -2820,11 +3145,14 @@ impl Chat {
             Constraint::Length(composer_height),
         ])
         .areas(conversation);
-        if search_height > 0
-            && let Some(search) = &self.message_search
-        {
-            draw_message_search_bar(frame, search_area, search, chrome);
+        if search_height > 0 && self.message_search.is_some() {
+            self.draw_message_search_panel(frame, search_area, chrome);
         }
+        let restore = &self.history_restore;
+        let room = self
+            .timeline
+            .and_then(|id| self.rooms.iter().find(|room| room.id == id));
+        let composer = room.and_then(|room| self.composers.get(&room.id));
         let title = room.map_or_else(
             || Line::from(" Messages "),
             |room| Line::styled(room.title.as_str(), Modifier::BOLD),
@@ -2849,7 +3177,10 @@ impl Chat {
             .or_else(|| {
                 self.message_search
                     .as_ref()
-                    .and_then(MessageSearch::current_id)
+                    .and_then(MessageSearch::selected_hit)
+                    .filter(|hit| Some(hit.chat_id) == self.timeline)
+                    .and_then(|hit| hit.message_id)
+                    .filter(|id| self.history.messages.contains_key(id))
             });
         let voice = shared_media.voice_progress();
         if inner.width > 0 && inner.height > 0 {
@@ -3221,13 +3552,14 @@ impl Chat {
                 "Type to filter chats & people   ↑/↓ Move   Enter Open   Esc Cancel"
             }
         } else if let Some(search) = &self.message_search {
-            if search.paging.is_some() {
-                "Searching older messages…   Esc Cancel"
+            if search.jumping.is_some() {
+                "Jumping to message…   Esc Cancel"
+            } else if let Some(error) = search.error.as_deref() {
+                error
+            } else if search.is_searching() {
+                "Searching messages via API…   Tab Scope   Esc Cancel"
             } else {
-                search
-                    .feedback
-                    .as_deref()
-                    .unwrap_or("↑ Older match   ↓ Newer match   Enter Focus message   Esc Close")
+                "↑/↓ Results   Enter Jump   Tab Scope (This chat/All)   Esc Close"
             }
         } else if let Some(focus) = &self.message_focus {
             match focus.action {
@@ -3617,50 +3949,149 @@ impl Chat {
             }
         }
     }
-}
 
-fn draw_message_search_bar(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    search: &MessageSearch,
-    chrome: Chrome,
-) {
-    if area.is_empty() {
-        return;
-    }
-    let count = search.count_label();
-    if area.height >= 3 {
-        let mut block = Block::bordered()
-            .style(chrome.panel())
-            .border_style(chrome.accent)
-            .title(Line::styled(
-                " Find in messages ",
-                Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
-            ));
-        if !count.is_empty() {
-            block = block.title(Line::styled(count, chrome.muted).right_aligned());
+    fn draw_message_search_panel(&mut self, frame: &mut Frame<'_>, area: Rect, chrome: Chrome) {
+        if area.is_empty() {
+            return;
         }
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        search.input.draw(
-            frame,
-            inner,
-            "Search conversation… (↑ older, ↓ newer)",
-            chrome,
-        );
-    } else {
-        search.input.draw(frame, area, "Find in messages…", chrome);
+        let input_height = if area.height >= 3 { 3 } else { 1 };
+        let [input_area, results_area] =
+            Layout::vertical([Constraint::Length(input_height), Constraint::Min(0)]).areas(area);
+
+        {
+            let search = self
+                .message_search
+                .as_ref()
+                .expect("message search is open");
+            let count = search.status_label();
+            if input_height >= 3 {
+                let mut block = Block::bordered()
+                    .style(chrome.panel())
+                    .border_style(chrome.accent)
+                    .title(Line::styled(
+                        " Find in messages ",
+                        Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD),
+                    ));
+                if !count.is_empty() {
+                    block = block.title(Line::styled(count, chrome.muted).right_aligned());
+                }
+                let inner = block.inner(input_area);
+                frame.render_widget(block, input_area);
+                search.input.draw(
+                    frame,
+                    inner,
+                    "Search via API… (Tab scope, Enter jump)",
+                    chrome,
+                );
+            } else {
+                search
+                    .input
+                    .draw(frame, input_area, "Find in messages…", chrome);
+            }
+        }
+
+        if results_area.height < 3 {
+            return;
+        }
+        self.pointer.message_search = results_area;
+        let block = Block::bordered()
+            .style(chrome.panel())
+            .border_style(chrome.border)
+            .title(Line::styled(" Matches ", chrome.muted));
+
+        let (error, scope, hit_count) = {
+            let search = self
+                .message_search
+                .as_ref()
+                .expect("message search is open");
+            (search.error.clone(), search.scope, search.results.len())
+        };
+        if let Some(error) = error {
+            let inner = block.inner(results_area);
+            frame.render_widget(block, results_area);
+            frame.render_widget(Paragraph::new(error).style(chrome.muted), inner);
+            return;
+        }
+        if hit_count == 0 {
+            return;
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs() as i64);
+        let inner_width = usize::from(results_area.width.saturating_sub(4));
+        let items: Vec<ListItem<'_>> = self
+            .message_search
+            .as_ref()
+            .expect("message search is open")
+            .results
+            .iter()
+            .map(|hit| {
+                let time = format_relative_time(hit.date, now);
+                let label = if scope == MessageSearchScope::AllChats && !hit.chat_title.is_empty() {
+                    format!("{}: {}", hit.chat_title, hit.snippet)
+                } else {
+                    hit.snippet.clone()
+                };
+                ListItem::new(sidebar_line(
+                    &label,
+                    &time,
+                    0,
+                    inner_width,
+                    false,
+                    chrome.accent,
+                ))
+            })
+            .collect();
+        let list = List::new(items)
+            .block(block)
+            .highlight_symbol("› ")
+            .highlight_spacing(HighlightSpacing::Always)
+            .highlight_style(chrome.selection().add_modifier(Modifier::BOLD));
+
+        let (offset, selected_index) = {
+            let search = self
+                .message_search
+                .as_mut()
+                .expect("message search is open");
+            search.clamp_selection(false);
+            frame.render_stateful_widget(list, results_area, &mut search.selected);
+            (search.selected.offset(), search.selected.selected())
+        };
+        let visible_rows = usize::from(results_area.height.saturating_sub(2));
+        for row in 0..visible_rows.min(hit_count.saturating_sub(offset)) {
+            let match_index = offset + row;
+            let row_area = Rect::new(
+                results_area.x + 1,
+                results_area.y + 1 + row as u16,
+                results_area.width.saturating_sub(2),
+                1,
+            );
+            self.pointer
+                .targets
+                .push((row_area, Hit::SearchMessage(match_index)));
+            if self
+                .pointer
+                .position
+                .is_some_and(|position| row_area.contains(position))
+                && selected_index != Some(match_index)
+            {
+                frame
+                    .buffer_mut()
+                    .set_style(row_area, Style::new().bg(chrome.selected));
+            }
+        }
     }
 }
 
-fn sidebar_line<'a>(
-    name: &'a str,
+fn sidebar_line(
+    name: &str,
     time: &str,
     unread: u64,
     width: usize,
     avatar: bool,
     accent: Color,
-) -> Line<'a> {
+) -> Line<'static> {
     let prefix = if avatar { "     " } else { "" };
     let count = if unread == 0 {
         String::new()
@@ -3698,7 +4129,7 @@ fn sidebar_line<'a>(
     } else {
         Style::new()
     };
-    spans.push(Span::styled(&name[..end], name_style));
+    spans.push(Span::styled(name[..end].to_owned(), name_style));
     spans.push(Span::raw(" ".repeat(available - used)));
     if !time.is_empty() {
         spans.push(Span::styled(
@@ -5100,10 +5531,9 @@ mod tests {
     }
 
     #[test]
-    fn message_search_matches_steps_wraps_and_focuses_on_enter() {
+    fn api_message_search_caches_steps_and_jumps_around_hit() {
         let mut chat = Chat {
             timeline: Some(1),
-            users: HashMap::from([(2, "Bob".into())]),
             ..Chat::default()
         };
         chat.update(
@@ -5113,91 +5543,86 @@ mod tests {
             }))
             .unwrap(),
         );
-        for value in [
-            json!({"id": 10, "chat_id": 1, "sender_id": 2, "outgoing": false, "text": "Early coffee plan"}),
-            json!({"id": 11, "chat_id": 1, "sender_id": 2, "outgoing": false, "text": "No match here"}),
-            json!({"id": 12, "chat_id": 1, "outgoing": true, "text": "Sounds good", "reply_to": {"message_id": 10, "text": "Coffee?"}}),
-        ] {
-            chat.history
-                .insert_live(serde_json::from_value(value).unwrap());
-        }
-
-        chat.open_message_search();
-        chat.paste_message_search("coffee");
-        {
-            let search = chat.message_search.as_ref().unwrap();
-            assert_eq!(search.matches, vec![12, 10]);
-            assert_eq!(search.current_id(), Some(12));
-            assert_eq!(search.count_label(), " 1/2 ");
-        }
-
-        chat.message_search_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        assert_eq!(chat.message_search.as_ref().unwrap().current_id(), Some(10));
-        assert_eq!(chat.message_search.as_ref().unwrap().count_label(), " 2/2 ");
-
-        // Stepping older at oldest loaded match wraps when no older history exists.
-        chat.message_search_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        assert_eq!(chat.message_search.as_ref().unwrap().current_id(), Some(12));
-
-        // Group sender match works too.
-        if let Some(search) = &mut chat.message_search {
-            search
-                .input
-                .edit(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        }
-        chat.paste_message_search("bob");
-        assert_eq!(chat.message_search.as_ref().unwrap().matches, vec![11, 10]);
-
-        chat.message_search_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(chat.message_search.is_none());
-        assert_eq!(chat.message_focus.as_ref().map(|focus| focus.id), Some(11));
-    }
-
-    #[test]
-    fn message_search_pages_older_history_when_needed() {
-        let mut chat = Chat {
-            timeline: Some(1),
-            ..Chat::default()
-        };
         chat.history.queued = None;
-        chat.history.accept_page(
-            1,
-            Page::Latest,
+        chat.history.insert_live(
             serde_json::from_value(json!({
-                "messages": [{"id": 25, "chat_id": 1, "outgoing": false, "text": "Recent chatter"}],
-                "has_more": true
+                "id": 25, "chat_id": 1, "outgoing": false, "text": "Latest chatter"
             }))
             .unwrap(),
         );
 
         chat.open_message_search();
-        chat.paste_message_search("target");
-        assert!(chat.message_search.as_ref().unwrap().matches.is_empty());
-
-        chat.message_search_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(chat.history.queued == Some(Page::Before(25)));
-        assert!(chat.message_search.as_ref().unwrap().paging.is_some());
-
-        let page = chat.history.queued.take().unwrap();
-        chat.finish_history(
-            HistoryRequest {
-                id: 1,
-                room: 1,
-                page,
-            },
-            helper::Reply {
-                id: 1,
-                result: Some(json!({
-                    "messages": [{"id": 8, "chat_id": 1, "outgoing": false, "text": "Found target here"}],
-                    "has_more": false
-                })),
-                error: None,
-            },
+        if let Some(search) = &mut chat.message_search {
+            search.input.paste("coffee");
+            search.result_query = "coffee".into();
+            search.pending_requests =
+                vec![(70, None, "coffee".into(), MessageSearchScope::CurrentChat)];
+        }
+        let search_reply = helper::Reply {
+            id: 70,
+            result: Some(json!({
+                "results": [
+                    {
+                        "chat_id": 1,
+                        "chat_title": "Project",
+                        "message_id": 5,
+                        "net_message_id": "mid.$old",
+                        "date": 1700000000,
+                        "timestamp_ms": 1700000000000i64,
+                        "snippet": "Old coffee plan"
+                    },
+                    {
+                        "chat_id": 1,
+                        "chat_title": "Project",
+                        "message_id": 25,
+                        "date": 1700000010,
+                        "timestamp_ms": 1700000010000i64,
+                        "snippet": "Coffee update"
+                    }
+                ]
+            })),
+            error: None,
+        };
+        assert_eq!(chat.handle_search_reply(&search_reply), Some(false));
+        {
+            let search = chat.message_search.as_ref().unwrap();
+            assert_eq!(search.results.len(), 2);
+            assert_eq!(search.results[0].message_id, Some(25));
+            assert_eq!(search.results[1].message_id, Some(5));
+            assert_eq!(search.status_label(), " This chat · 1/2 ");
+        }
+        assert_eq!(
+            chat.search_cache
+                .get_messages(Some(1), None, "COFFEE")
+                .unwrap()
+                .len(),
+            2
         );
-        let search = chat.message_search.as_ref().unwrap();
-        assert!(search.paging.is_none());
-        assert_eq!(search.matches, vec![8]);
-        assert_eq!(search.current_id(), Some(8));
+
+        if let Some(search) = &mut chat.message_search {
+            search.select_step(1);
+            let hit = search.selected_hit().cloned().unwrap();
+            search.jumping = Some((71, hit));
+        }
+        let jump_reply = helper::Reply {
+            id: 71,
+            result: Some(json!({
+                "messages": [
+                    {"id": 4, "chat_id": 1, "outgoing": false, "text": "Before"},
+                    {"id": 5, "chat_id": 1, "outgoing": false, "text": "Old coffee plan"}
+                ],
+                "has_more": true,
+                "has_newer": true,
+                "backup_more": false,
+                "target_id": 5
+            })),
+            error: None,
+        };
+        assert_eq!(chat.handle_search_reply(&jump_reply), Some(false));
+        assert!(chat.message_search.is_none());
+        assert_eq!(chat.message_focus.as_ref().map(|focus| focus.id), Some(5));
+        assert!(chat.history.has_older());
+        assert!(chat.history.has_newer());
     }
 
     #[test]

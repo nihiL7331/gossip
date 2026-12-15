@@ -41,10 +41,10 @@ impl Page {
 
 #[derive(Deserialize)]
 pub struct HistoryPage {
-    messages: Vec<Message>,
-    has_more: bool,
+    pub messages: Vec<Message>,
+    pub has_more: bool,
     #[serde(default)]
-    backup_more: bool,
+    pub backup_more: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -175,10 +175,12 @@ impl History {
         self.queued.is_some()
     }
 
+    #[cfg(test)]
     pub fn has_older(&self) -> bool {
         self.has_older
     }
 
+    #[cfg(test)]
     pub fn has_newer(&self) -> bool {
         self.has_newer
     }
@@ -259,6 +261,28 @@ impl History {
             Page::After(_) => self.has_newer = response.has_more && progressed,
         }
         self.trim(matches!(page, Page::Before(_)));
+        self.deleted.clear();
+    }
+
+    /// Replaces the loaded history window with a page fetched around a target
+    /// search result so older and newer scrolling can continue from that slice.
+    pub fn accept_around_page(&mut self, room: i64, response: HistoryPage, has_newer: bool) {
+        self.messages.clear();
+        for message in response.messages {
+            if message.chat_id == room
+                && message.state == MessageState::Sent
+                && !self.deleted.contains(&message.id)
+            {
+                self.newest_seen = self.newest_seen.max(message.id);
+                self.messages.insert(message.id, message);
+            }
+        }
+        self.has_older = response.backup_more || (response.has_more && !self.messages.is_empty());
+        self.has_newer = has_newer && !self.messages.is_empty();
+        self.at_start = !self.has_older;
+        self.queued = None;
+        self.error = None;
+        self.viewport = Viewport::default();
         self.deleted.clear();
     }
 
