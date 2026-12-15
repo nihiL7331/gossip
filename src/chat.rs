@@ -304,7 +304,7 @@ struct Chat {
     editing: bool,
 }
 
-pub fn start(network: Option<Network>, fake: bool) -> Result<(), Box<dyn Error>> {
+pub fn start(auth: Option<crate::auth::AuthMode>, fake: bool) -> Result<(), Box<dyn Error>> {
     let demo = fake.then(tempfile::tempdir).transpose()?;
     let appearance = Appearance::load()?;
     let data = match &demo {
@@ -343,9 +343,14 @@ pub fn start(network: Option<Network>, fake: bool) -> Result<(), Box<dyn Error>>
     let mut helper = runtime.block_on(Helper::start(&data, fake))?;
 
     let mut login = Vec::new();
-    if let Some(network) = network {
-        let prompt = format!("{} browser cookies (hidden): ", network.name());
-        login.push((network, rpassword::prompt_password(prompt)?));
+    if let Some(mode) = auth {
+        match runtime.block_on(crate::auth::authenticate(mode)) {
+            Ok(entries) => login.extend(entries),
+            Err(error) => {
+                runtime.block_on(helper.shutdown());
+                return Err(error);
+            }
+        }
     } else if fake {
         login.extend([
             (Network::Messenger, "c_user=1; xs=2; datr=3".into()),
