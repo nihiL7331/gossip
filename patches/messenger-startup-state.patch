@@ -1,0 +1,306 @@
+--- a/helper/internal/messenger/messenger.go
++++ b/helper/internal/messenger/messenger.go
+@@ -10,6 +10,7 @@
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"errors"
+ 	"strconv"
+ 	"sync"
+@@ -22,6 +23,7 @@
+ 	"go.mau.fi/mautrix-meta/pkg/messagix/dgw"
+ 	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
+ 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
++	"go.mau.fi/mautrix-meta/pkg/messagix/types"
+ 
+ 	"github.com/erictran308/tuimeta/helper/internal/backend"
+ 	"github.com/erictran308/tuimeta/helper/internal/browser"
+@@ -50,6 +52,21 @@
+ // sessionFile keeps the login between runs.
+ const sessionFile = "session.json"
+ 
++// webStateFile keeps messagix's loaded page/config state between runs so a
++// warm start can skip fetching and syncing the Messenger page.
++const webStateFile = "web_state.json"
++
++// cachedStateTimeout bounds an attempt to connect with saved messagix state
++// before falling back to loading the page afresh.
++const cachedStateTimeout = 25 * time.Second
++
++type cachedWebState struct {
++	Version int             `json:"version"`
++	UserID  int64           `json:"user_id"`
++	State   json.RawMessage `json:"state"`
++	Initial json.RawMessage `json:"initial,omitempty"`
++}
++
+ // savedSession is what's kept: the cookies (as messagix last updated them),
+ // the browser the login named, and which encrypted-chat device this login
+ // registered.
+@@ -163,6 +180,7 @@
+ 	contactTimes   []time.Time
+ 	contactLife    context.Context
+ 	contactRecheck time.Duration // ContactRecheck
++	stateSaveMu    sync.Mutex
+ }
+ 
+ var _ backend.Backend = (*Messenger)(nil)
+@@ -281,6 +299,7 @@
+ 	m.store = nil
+ 	m.teardownLocked()
+ 	m.reset()
++	m.clearWebState()
+ 	if st != nil {
+ 		hlog.Go("messenger store close", func() { _ = st.Close() })
+ 	}
+@@ -334,30 +353,88 @@
+ 	return m.dial(ctx, life, l)
+ }
+ 
+-// connectWith loads the Messenger page with the cookies, connects its socket
+-// and waits for the first sync. The session is saved only then. ctx bounds
+-// the wait; life is the connection's own lifetime.
++// connectWith loads the Messenger page (or reuses saved messagix state),
++// connects its socket and waits for the first sync. The session is saved
++// only then. ctx bounds the wait; life is the connection's own lifetime.
+ func (m *Messenger) connectWith(ctx, life context.Context, l login) error {
++	usedState, err := m.connectWithAttempt(ctx, life, l)
++	if err == nil || !usedState || life.Err() != nil || errors.Is(err, errReplaced) {
++		return err
++	}
++	if ctx.Err() != nil {
++		return err
++	}
++	hlog.Info("messenger: cached state failed; loading page", hlog.Kind(err))
++	m.clearWebState()
++	_, err = m.connectWithAttempt(ctx, life, l)
++	return err
++}
++
++func (m *Messenger) connectWithAttempt(ctx, life context.Context, l login) (bool, error) {
+ 	values := l.cookies
+ 	cli := newMessagix(values, l.as)
+-	user, initial, err := cli.LoadMessagesPage(ctx)
+-	if err != nil {
+-		hlog.Info("messenger: page load failed", hlog.Kind(err))
+-		return loginError(err)
++	cuser, _ := strconv.ParseInt(values["c_user"], 10, 64)
++	usedState := false
++	var user types.UserInfo
++	var initial *table.LSTable
++	var initialRaw json.RawMessage
++
++	if cached := m.loadWebState(cuser); cached != nil {
++		if err := cli.LoadState(cached.State); err != nil {
++			hlog.Info("messenger: cached state unusable", hlog.Kind(err))
++			m.clearWebState()
++		} else if account, err := cli.GetCurrentAccount(); err != nil {
++			hlog.Info("messenger: cached state has no account", hlog.Kind(err))
++			m.clearWebState()
++		} else if len(cached.Initial) == 0 {
++			hlog.Info("messenger: cached state has no initial chats")
++			m.clearWebState()
++		} else {
++			var page table.LSTable
++			if err := json.Unmarshal(cached.Initial, &page); err != nil {
++				hlog.Info("messenger: cached chats unusable", hlog.Kind(err))
++				m.clearWebState()
++			} else {
++				user = account
++				initial = &page
++				initialRaw = cached.Initial
++				usedState = true
++				hlog.Info("messenger: using saved connection state")
++				var cancel context.CancelFunc
++				ctx, cancel = context.WithTimeout(ctx, cachedStateTimeout)
++				defer cancel()
++			}
++		}
++	}
++	if !usedState {
++		hlog.Info("messenger: loading page")
++		var err error
++		user, initial, err = cli.LoadMessagesPage(ctx)
++		if err != nil {
++			hlog.Info("messenger: page load failed", hlog.Kind(err))
++			return false, loginError(err)
++		}
++		if initial != nil {
++			if raw, err := json.Marshal(initial); err != nil {
++				hlog.Warn("messenger: can't encode initial chats", hlog.Kind(err))
++			} else {
++				initialRaw = raw
++			}
++		}
++		hlog.Info("messenger: page loaded")
+ 	}
+ 	fbid := user.GetFBID()
+-	cuser, _ := strconv.ParseInt(values["c_user"], 10, 64)
+ 	if fbid == 0 {
+-		return errLoggedOutCookies
++		return usedState, errLoggedOutCookies
+ 	}
+ 	if fbid != cuser {
+-		return errMixedCookies
++		return usedState, errMixedCookies
+ 	}
+ 	ready := make(chan error, 1)
+ 	m.mu.Lock()
+ 	if m.closed {
+ 		m.mu.Unlock()
+-		return proto.Err(proto.Internal, "The helper is quitting.")
++		return usedState, proto.Err(proto.Internal, "The helper is quitting.")
+ 	}
+ 	m.teardownLocked()
+ 	gen := m.gen
+@@ -370,8 +447,16 @@
+ 	p := m.person(fbid)
+ 	p.name, p.username, p.avatar, p.known = m.selfName, user.GetUsername(), m.selfAvatar, true
+ 	m.mu.Unlock()
++	if usedState {
++		m.applyInitialPage(gen, initial)
++	}
+ 
+ 	var once sync.Once
++	var initialOnce sync.Once
++	eventInitial := initial
++	if usedState {
++		eventInitial = nil
++	}
+ 	signal := func(err error) { once.Do(func() { ready <- err }) }
+ 	cli.SetEventHandler(func(_ context.Context, evt any) {
+ 		defer func() {
+@@ -379,11 +464,17 @@
+ 				hlog.Recovered("messenger event", v)
+ 			}
+ 		}()
+-		m.onMetaEvent(gen, evt, initial, signal)
++		var page *table.LSTable
++		switch evt.(type) {
++		case *messagix.ConnectedEvent, *messagix.ReconnectedEvent:
++			initialOnce.Do(func() { page = eventInitial })
++		}
++		m.onMetaEvent(gen, evt, page, signal)
+ 	})
+ 	if err := cli.Connect(life); err != nil {
+-		return proto.Err(proto.NetworkError, "Can't connect to Messenger; check the connection and try again.")
++		return usedState, proto.Err(proto.NetworkError, "Can't connect to Messenger; check the connection and try again.")
+ 	}
++	var err error
+ 	select {
+ 	case err = <-ready:
+ 	case <-ctx.Done():
+@@ -395,14 +486,91 @@
+ 			m.teardownLocked()
+ 		}
+ 		m.mu.Unlock()
+-		return err
++		return usedState, err
+ 	}
+ 	if !m.keepSession(gen, fbid, cookieValues(cli), l.as) {
+-		return errReplaced
++		return usedState, errReplaced
+ 	}
+ 	m.becameReady(gen)
++	if !usedState {
++		// Keep the saved sync cursors and initial chat table as one snapshot;
++		// later cached starts replay deltas from that snapshot.
++		hlog.Go("messenger state save", func() { m.saveWebState(gen, fbid, cli, initialRaw) })
++	}
+ 	hlog.Go("messenger e2ee", func() { m.connectE2EE(gen) })
+-	return nil
++	return usedState, nil
++}
++
++func (m *Messenger) loadWebState(userID int64) *cachedWebState {
++	if userID == 0 {
++		return nil
++	}
++	var cached cachedWebState
++	ok, err := m.d.Session.LoadJSON(webStateFile, &cached)
++	if err != nil {
++		hlog.Warn("messenger: can't read saved connection state", hlog.Kind(err))
++		m.clearWebState()
++		return nil
++	}
++	if !ok {
++		return nil
++	}
++	if cached.Version != 1 || cached.UserID != userID || len(cached.State) == 0 {
++		m.clearWebState()
++		return nil
++	}
++	return &cached
++}
++
++func (m *Messenger) clearWebState() {
++	if err := m.d.Session.Remove(webStateFile); err != nil {
++		hlog.Warn("messenger: can't remove saved connection state", hlog.Kind(err))
++	}
++}
++
++func (m *Messenger) saveWebState(gen int, userID int64, cli *messagix.Client, initial json.RawMessage) {
++	for range 20 {
++		m.mu.Lock()
++		current := m.gen == gen && !m.closed && m.sess != nil && m.sess.UserID == userID
++		m.mu.Unlock()
++		if !current {
++			return
++		}
++		m.stateSaveMu.Lock()
++		m.mu.Lock()
++		current = m.gen == gen && !m.closed && m.sess != nil && m.sess.UserID == userID
++		m.mu.Unlock()
++		if !current {
++			m.stateSaveMu.Unlock()
++			return
++		}
++		state, err := cli.DumpState()
++		m.stateSaveMu.Unlock()
++		if err != nil {
++			hlog.Warn("messenger: can't dump connection state", hlog.Kind(err))
++			return
++		}
++		if len(state) > 0 {
++			m.mu.Lock()
++			if m.gen == gen && !m.closed && m.sess != nil && m.sess.UserID == userID {
++				m.writeWebStateLocked(userID, state, initial)
++			}
++			m.mu.Unlock()
++			return
++		}
++		time.Sleep(100 * time.Millisecond)
++	}
++}
++
++func (m *Messenger) writeWebStateLocked(userID int64, state, initial json.RawMessage) {
++	data, err := json.Marshal(cachedWebState{Version: 1, UserID: userID, State: state, Initial: initial})
++	if err != nil {
++		hlog.Warn("messenger: can't encode connection state", hlog.Kind(err))
++		return
++	}
++	if err := m.d.Session.Save(webStateFile, data); err != nil {
++		hlog.Warn("messenger: can't save connection state", hlog.Kind(err))
++	}
+ }
+ 
+ // keepSession records and saves the login of the connection gen, which has
+@@ -445,6 +613,8 @@
+ 		signal(nil)
+ 	case *messagix.ReconnectedEvent:
+ 		hlog.Info("messenger: reconnected")
++		m.applyInitialPage(gen, initial)
++		m.openStore(gen)
+ 		m.becameReady(gen)
+ 		signal(nil)
+ 	case *messagix.TransientDisconnectEvent:
+@@ -591,6 +761,8 @@
+ 		}
+ 	}
+ 	m.mu.Unlock()
++	m.stateSaveMu.Lock()
++	m.stateSaveMu.Unlock()
+ 	done := make(chan struct{})
+ 	go func() {
+ 		defer close(done)
