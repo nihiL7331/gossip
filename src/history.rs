@@ -14,7 +14,7 @@ use crate::helper::{Message, MessageState};
 const PAGE_SIZE: usize = 24;
 const WINDOW_SIZE: usize = 4 * PAGE_SIZE;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Latest,
     Before(i64),

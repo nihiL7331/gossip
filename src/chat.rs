@@ -62,6 +62,7 @@ use crate::{
 
 const BROWSE_CONTROLS: &str = "↑/↓ Chats   / Messages   Ctrl+K Search   Ctrl+F/B Page   G/gg Ends   n/N Unread   Alt+B Sidebar   s Stories   Enter Write   t Settings   q Quit";
 const MAX_JUMP_PAGES: u8 = 10;
+const HISTORY_CACHE_ROOMS: usize = 16;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -85,6 +86,40 @@ struct HistoryRequest {
     id: u64,
     room: i64,
     page: Page,
+}
+
+#[derive(Default)]
+struct HistoryCache {
+    rooms: Vec<(i64, History)>,
+}
+
+impl HistoryCache {
+    fn take(&mut self, room: i64) -> Option<History> {
+        let index = self.rooms.iter().position(|(id, _)| *id == room)?;
+        Some(self.rooms.remove(index).1)
+    }
+
+    fn put(&mut self, room: i64, history: History) {
+        self.rooms.retain(|(id, _)| *id != room);
+        self.rooms.push((room, history));
+        if self.rooms.len() > HISTORY_CACHE_ROOMS {
+            self.rooms.remove(0);
+        }
+    }
+
+    fn get_mut(&mut self, room: i64) -> Option<&mut History> {
+        self.rooms
+            .iter_mut()
+            .find_map(|(id, history)| (*id == room).then_some(history))
+    }
+
+    fn remove(&mut self, room: i64) {
+        self.rooms.retain(|(id, _)| *id != room);
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(i64) -> bool) {
+        self.rooms.retain(|(id, _)| keep(*id));
+    }
 }
 
 #[derive(Default)]
@@ -315,10 +350,11 @@ struct Chat {
     selected: ListState,
     timeline: Option<i64>,
     history: History,
+    history_cache: HistoryCache,
     history_restore: HistoryRestore,
     users: HashMap<i64, String>,
     usernames: HashMap<i64, String>,
-    history_request: Option<HistoryRequest>,
+    history_requests: Vec<HistoryRequest>,
     status: String,
     composers: HashMap<i64, Composer>,
     message_focus: Option<MessageFocus>,
@@ -527,7 +563,7 @@ async fn run(
                         let older = matches!(key.code, KeyCode::PageUp)
                             || (key.code == KeyCode::Char('b')
                                 && key.modifiers.contains(KeyModifiers::CONTROL));
-                        chat.history.scroll(older, chat.history_request.is_some());
+                        chat.history.scroll(older, chat.pending_page().is_some());
                     } else if key.code == KeyCode::End
                         && (!chat.editing || key.modifiers.contains(KeyModifiers::CONTROL))
                     {
@@ -675,6 +711,9 @@ async fn run(
                     } else if matches!(state, AccountState::LoggedOut) {
                         chat.history_restore = HistoryRestore::default();
                     }
+                    if matches!(state, AccountState::LoggedOut) {
+                        chat.clear_history_cache_for_network(network);
+                    }
                     match state {
                         AccountState::Ready if !was_ready => {
                             room_requests[index] = Some(helper.request("load_chats", json!({
@@ -718,8 +757,12 @@ async fn run(
                             }
                         }
                     }
-                    if chat.history_request.as_ref().is_some_and(|request| request.id == reply.id) {
-                        let request = chat.history_request.take().expect("matched history request");
+                    if let Some(index) = chat
+                        .history_requests
+                        .iter()
+                        .position(|request| request.id == reply.id)
+                    {
+                        let request = chat.history_requests.remove(index);
                         chat.finish_history(request, reply);
                     } else if chat.history_restore.request == Some(reply.id) {
                         chat.history_restore.finish(reply.error);
@@ -783,16 +826,21 @@ async fn run(
         if open_room {
             chat.editing = chat.timeline.is_some();
         }
-        if let Some(room) = selected
-            && chat.history_request.is_none()
-        {
+        if let Some(room) = selected {
             if chat.history_restore.refresh_room.take() == Some(room) {
                 chat.history.reopen_older();
             }
-            if let Some(page) = chat.history.queued.take() {
+            let can_dispatch = chat.history.queued.is_some()
+                && !chat
+                    .history_requests
+                    .iter()
+                    .any(|request| request.room == room);
+            if can_dispatch {
+                let page = chat.history.queued.take().expect("queued history page");
                 let id = helper.request("history", page.params(room)).await?;
                 chat.history.start_request();
-                chat.history_request = Some(HistoryRequest { id, room, page });
+                chat.history_requests
+                    .push(HistoryRequest { id, room, page });
             }
         }
         terminal.draw(|frame| chat.draw(frame, &mut photos, &mut shared_media, &clipboard))?;
@@ -979,11 +1027,24 @@ impl Chat {
     }
 
     fn set_timeline(&mut self, room: Option<i64>) {
+        if let Some(previous) = self.timeline {
+            let history = std::mem::take(&mut self.history);
+            self.history_cache.put(previous, history);
+        }
         self.timeline = room;
         self.editing = false;
         self.message_focus = None;
         self.message_search = None;
-        self.history = History::default();
+        self.history = room
+            .and_then(|room| self.history_cache.take(room))
+            .unwrap_or_default();
+        if let Some(room) = room
+            && self.history.messages.is_empty()
+            && self.history.queued.is_none()
+            && self.pending_history_page(room).is_none()
+        {
+            self.history.queued = Some(Page::Latest);
+        }
         self.history_restore.feedback = None;
         self.history_restore.pin = None;
     }
@@ -1046,7 +1107,7 @@ impl Chat {
             self.focus_message(id);
         } else if self
             .history
-            .request_more(older, self.history_request.is_some())
+            .request_more(older, self.pending_page().is_some())
         {
             if let Some(focus) = &mut self.message_focus {
                 focus.moving_older = Some(older);
@@ -1339,7 +1400,7 @@ impl Chat {
             return;
         }
         let older = first.is_none_or(|first| target < first);
-        let can_page = self.history_request.is_some() || self.history.request_more(older, false);
+        let can_page = self.pending_page().is_some() || self.history.request_more(older, false);
         self.message_focus = Some(MessageFocus {
             id: source,
             action: None,
@@ -1545,11 +1606,16 @@ impl Chat {
         };
     }
 
-    fn pending_page(&self) -> Option<Page> {
-        self.history_request
-            .as_ref()
-            .filter(|request| self.timeline == Some(request.room))
+    fn pending_history_page(&self, room: i64) -> Option<Page> {
+        self.history_requests
+            .iter()
+            .find(|request| request.room == room)
             .map(|request| request.page)
+    }
+
+    fn pending_page(&self) -> Option<Page> {
+        self.timeline
+            .and_then(|room| self.pending_history_page(room))
     }
 
     fn toggle_sidebar(&mut self) {
@@ -2091,7 +2157,8 @@ impl Chat {
                 }
                 self.set_timeline(Some(hit.chat_id));
             }
-            self.history_request = None;
+            self.history_requests
+                .retain(|request| request.room != hit.chat_id);
             self.history
                 .accept_around_page(hit.chat_id, jump.page, jump.has_newer);
             self.message_search = None;
@@ -2476,7 +2543,22 @@ impl Chat {
 
     fn jump_to_latest(&mut self) {
         let paging = matches!(self.pending_page(), Some(Page::Before(_) | Page::After(_)));
+        if paging && let Some(room) = self.timeline {
+            self.history_requests.retain(|request| request.room != room);
+        }
         self.history.jump_to_latest(paging);
+    }
+
+    fn clear_history_cache_for_network(&mut self, network: Network) {
+        let rooms: HashSet<i64> = self
+            .rooms
+            .iter()
+            .filter(|room| room.network == network)
+            .map(|room| room.id)
+            .collect();
+        self.history_cache.retain(|room| !rooms.contains(&room));
+        self.history_requests
+            .retain(|request| !rooms.contains(&request.room));
     }
 
     fn update(&mut self, event: helper::Event) -> bool {
@@ -2487,6 +2569,18 @@ impl Chat {
                 attempts_left,
             } => {
                 let encrypted_room = self.timeline.filter(|_| self.in_encrypted_messenger_room());
+                if state == BackupState::Restored && self.history_restore.state != Some(state) {
+                    let encrypted_rooms: Vec<i64> = self
+                        .rooms
+                        .iter()
+                        .filter(|room| room.network == Network::Messenger && room.encrypted)
+                        .map(|room| room.id)
+                        .collect();
+                    self.history_cache
+                        .retain(|room| !encrypted_rooms.contains(&room));
+                    self.history_requests
+                        .retain(|request| !encrypted_rooms.contains(&request.room));
+                }
                 let restore = &mut self.history_restore;
                 if state == BackupState::Restored && restore.state != Some(state) {
                     restore.refresh_room = encrypted_room;
@@ -2522,6 +2616,9 @@ impl Chat {
                 let selected = self.selected_room();
                 self.rooms.retain(|room| room.id != chat_id);
                 self.composers.remove(&chat_id);
+                self.history_cache.remove(chat_id);
+                self.history_requests
+                    .retain(|request| request.room != chat_id);
                 self.reselect(selected);
                 self.clamp_channel_search_selection(false);
             }
@@ -2562,6 +2659,9 @@ impl Chat {
             helper::Event::Message { message } if message.state == MessageState::Sent => {
                 self.search_cache.invalidate_room(message.chat_id);
                 if Some(message.chat_id) != self.timeline {
+                    if let Some(history) = self.history_cache.get_mut(message.chat_id) {
+                        history.insert_live(message);
+                    }
                     return false;
                 }
                 if self.history.is_new_incoming(&message)
@@ -2569,8 +2669,10 @@ impl Chat {
                     && (self.message_focus.is_none() || self.history.is_scrolled_up())
                 {
                     self.clear_message_focus();
-                    if matches!(self.pending_page(), Some(Page::Before(_) | Page::After(_))) {
-                        self.history_request = None;
+                    if matches!(self.pending_page(), Some(Page::Before(_) | Page::After(_)))
+                        && let Some(room) = self.timeline
+                    {
+                        self.history_requests.retain(|request| request.room != room);
                     }
                     if matches!(self.history.queued, Some(Page::Before(_) | Page::After(_))) {
                         self.history.queued = None;
@@ -2598,6 +2700,10 @@ impl Chat {
             } => {
                 self.search_cache.invalidate_room(chat_id);
                 if Some(chat_id) != self.timeline {
+                    let loading = self.pending_history_page(chat_id).is_some();
+                    if let Some(history) = self.history_cache.get_mut(chat_id) {
+                        history.delete(message_ids, loading);
+                    }
                     return false;
                 }
                 let loading = self.pending_page().is_some();
@@ -2626,20 +2732,27 @@ impl Chat {
         );
     }
 
-    fn finish_history(&mut self, request: HistoryRequest, reply: helper::Reply) {
-        if self.timeline != Some(request.room) || self.history.queued.is_some() {
-            return;
-        }
+    fn apply_history_reply(history: &mut History, request: &HistoryRequest, reply: helper::Reply) {
         if let Some(error) = reply.error {
-            self.history.error = Some(clean(&error.message, 255, false));
+            history.error = Some(clean(&error.message, 255, false));
         } else if let Some(page) = reply
             .result
             .and_then(|result| serde_json::from_value(result).ok())
         {
-            self.history.accept_page(request.room, request.page, page);
+            history.accept_page(request.room, request.page, page);
         } else {
-            self.history.error = Some("The helper returned an invalid history page".into());
+            history.error = Some("The helper returned an invalid history page".into());
         }
+    }
+
+    fn finish_history(&mut self, request: HistoryRequest, reply: helper::Reply) {
+        if self.timeline != Some(request.room) {
+            if let Some(history) = self.history_cache.get_mut(request.room) {
+                Self::apply_history_reply(history, &request, reply);
+            }
+            return;
+        }
+        Self::apply_history_reply(&mut self.history, &request, reply);
         if let Some(focus) = &mut self.message_focus
             && let Some(older) = focus.moving_older.take()
         {
@@ -2764,6 +2877,8 @@ impl Chat {
         self.search_cache.invalidate_room(chat_id);
         if Some(chat_id) == self.timeline {
             self.history.insert_live(message);
+        } else if let Some(history) = self.history_cache.get_mut(chat_id) {
+            history.insert_live(message);
         }
         send_more
     }
@@ -4802,16 +4917,117 @@ mod tests {
             .or_default()
             .paste("Keep this draft");
         chat.focus_message(10);
-        chat.history_request = Some(HistoryRequest {
+        chat.history_requests.push(HistoryRequest {
             id: 1,
             room: 1,
             page: Page::Before(1),
         });
         chat.update(event(13, false, false));
         assert_eq!(last_visible(&mut chat), 13);
-        assert!(chat.history_request.is_none());
+        assert!(chat.history_requests.is_empty());
         assert!(chat.message_focus.is_none());
         assert_eq!(chat.composers[&1].message(), Some("Keep this draft"));
+    }
+
+    #[test]
+    fn switching_chats_restores_cached_history_and_routes_pending_pages() {
+        let message = |id, chat_id, text| -> Message {
+            serde_json::from_value(json!({
+                "id": id, "chat_id": chat_id, "outgoing": false, "text": text
+            }))
+            .unwrap()
+        };
+        let mut chat = Chat {
+            timeline: Some(1),
+            ..Chat::default()
+        };
+        chat.history.queued = None;
+        chat.history.insert_live(message(10, 1, "Ten"));
+        chat.history.insert_live(message(11, 1, "Eleven"));
+        chat.history_requests.push(HistoryRequest {
+            id: 7,
+            room: 1,
+            page: Page::Before(10),
+        });
+
+        chat.set_timeline(Some(2));
+        assert!(chat.history.messages.is_empty());
+        assert_eq!(chat.history.queued, Some(Page::Latest));
+        assert!(
+            chat.history_cache
+                .get_mut(1)
+                .is_some_and(|history| history.messages.len() == 2)
+        );
+
+        let request = chat.history_requests.remove(0);
+        chat.finish_history(
+            request,
+            helper::Reply {
+                id: 7,
+                result: Some(json!({
+                    "messages": [
+                        {"id": 5, "chat_id": 1, "outgoing": false, "text": "Five"}
+                    ],
+                    "has_more": false
+                })),
+                error: None,
+            },
+        );
+
+        chat.history.queued = None;
+        chat.history.insert_live(message(20, 2, "Twenty"));
+        chat.set_timeline(Some(1));
+        assert!(chat.history.queued.is_none());
+        assert!(chat.history.messages.contains_key(&5));
+        assert!(chat.history.messages.contains_key(&10));
+        assert!(chat.history.messages.contains_key(&11));
+
+        chat.set_timeline(Some(2));
+        assert!(chat.history.messages.contains_key(&20));
+    }
+
+    #[test]
+    fn inactive_room_updates_reach_the_cached_history() {
+        let mut chat = Chat {
+            timeline: Some(1),
+            ..Chat::default()
+        };
+        chat.history.queued = None;
+        chat.history.insert_live(
+            serde_json::from_value(json!({
+                "id": 10, "chat_id": 1, "outgoing": false, "text": "Before"
+            }))
+            .unwrap(),
+        );
+        chat.set_timeline(Some(2));
+
+        chat.update(
+            serde_json::from_value(json!({
+                "event": "message",
+                "message": {
+                    "id": 12, "chat_id": 1, "outgoing": false, "text": "While away"
+                }
+            }))
+            .unwrap(),
+        );
+        chat.update(
+            serde_json::from_value(json!({
+                "event": "message_deleted",
+                "chat_id": 1,
+                "message_ids": [10]
+            }))
+            .unwrap(),
+        );
+
+        chat.set_timeline(Some(1));
+        assert!(!chat.history.messages.contains_key(&10));
+        assert_eq!(
+            chat.history
+                .messages
+                .get(&12)
+                .map(|message| message.text.as_str()),
+            Some("While away")
+        );
     }
 
     #[test]
