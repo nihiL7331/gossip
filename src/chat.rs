@@ -60,7 +60,7 @@ use crate::{
     voice::{PROGRESS_STEPS, VoiceProgress},
 };
 
-const BROWSE_CONTROLS: &str = "↑/↓ Chats   / Search   Ctrl+F Find   n/N Unread   b Sidebar   s Stories   Enter Write   t Settings   q Quit";
+const BROWSE_CONTROLS: &str = "↑/↓ Chats   / Messages   Ctrl+K Search   Ctrl+F/B Page   G/gg Ends   n/N Unread   Alt+B Sidebar   s Stories   Enter Write   t Settings   q Quit";
 const MAX_JUMP_PAGES: u8 = 10;
 
 #[derive(Deserialize)]
@@ -438,6 +438,7 @@ async fn run(
     let mut read_requests = HashSet::new();
     let mut accounts = [AccountState::Connecting; 2];
     let mut room_requests = [None; 2];
+    let mut pending_g = false;
     for (network, cookies) in login {
         let id = helper
             .request(
@@ -477,6 +478,7 @@ async fn run(
             () = wait_for_deadline(search_deadline) => chat.dispatch_pending_search(helper).await?,
             event = keys.next() => match event.transpose()? {
                 Some(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                    let g_pending = std::mem::take(&mut pending_g);
                     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
                         return Ok(());
                     }
@@ -497,7 +499,7 @@ async fn run(
                         }
                     } else if key.kind == KeyEventKind::Press
                         && key.code == KeyCode::Char('b')
-                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.modifiers.contains(KeyModifiers::ALT)
                     {
                         chat.toggle_sidebar();
                     } else if key.kind == KeyEventKind::Press
@@ -506,13 +508,6 @@ async fn run(
                     {
                         clipboard.cancel();
                         chat.open_channel_search();
-                    } else if key.kind == KeyEventKind::Press
-                        && key.code == KeyCode::Char('f')
-                        && key.modifiers.contains(KeyModifiers::CONTROL)
-                        && chat.timeline.is_some()
-                    {
-                        clipboard.cancel();
-                        chat.open_message_search();
                     } else if chat.channel_search.is_some() {
                         if chat.channel_search_key(key, helper).await? {
                             clipboard.cancel();
@@ -522,11 +517,17 @@ async fn run(
                         chat.message_search_key(key, helper).await?;
                     } else if chat.message_focus.is_some() {
                         chat.message_key(key, helper, &mut shared_media).await?;
-                    } else if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                    } else if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+                        || (matches!(key.code, KeyCode::Char('f' | 'b'))
+                            && key.modifiers.contains(KeyModifiers::CONTROL))
+                    {
                         if chat.history_restore.request.is_none() {
                             chat.history_restore.feedback = None;
                         }
-                        chat.history.scroll(key.code == KeyCode::PageUp, chat.history_request.is_some());
+                        let older = matches!(key.code, KeyCode::PageUp)
+                            || (key.code == KeyCode::Char('b')
+                                && key.modifiers.contains(KeyModifiers::CONTROL));
+                        chat.history.scroll(older, chat.history_request.is_some());
                     } else if key.code == KeyCode::End
                         && (!chat.editing || key.modifiers.contains(KeyModifiers::CONTROL))
                     {
@@ -569,9 +570,29 @@ async fn run(
                             KeyCode::Char('b') if key.kind == KeyEventKind::Press
                                 && key.modifiers.is_empty() => chat.toggle_sidebar(),
                             KeyCode::Char('/') if key.kind == KeyEventKind::Press
-                                && key.modifiers.is_empty() => chat.open_channel_search(),
+                                && key.modifiers.is_empty() => {
+                                if chat.timeline.is_some() {
+                                    chat.open_message_search();
+                                } else {
+                                    chat.open_channel_search();
+                                }
+                            }
                             KeyCode::Char('s') if key.kind == KeyEventKind::Press
                                 && key.modifiers.is_empty() => chat.stories.open(helper).await?,
+                            KeyCode::Char('g') if key.kind == KeyEventKind::Press
+                                && key.modifiers.is_empty() && chat.timeline.is_some() => {
+                                if g_pending {
+                                    chat.history.jump_to_oldest();
+                                } else {
+                                    pending_g = true;
+                                }
+                            }
+                            KeyCode::Char('G') if key.kind == KeyEventKind::Press
+                                && !key.modifiers.intersects(
+                                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                                ) && chat.timeline.is_some() => {
+                                chat.jump_to_latest();
+                            }
                             KeyCode::Up | KeyCode::Char('k') => chat.select_room(-1),
                             KeyCode::Down | KeyCode::Char('j') => chat.select_room(1),
                             KeyCode::Char('r') if key.kind == KeyEventKind::Press
@@ -3607,16 +3628,16 @@ impl Chat {
             page.loading_text()
         } else if self.history.at_start && !self.editing {
             if restore_offered {
-                "Start of available history   r Restore history   t Settings   PgDn Newer"
+                "Start of available history   r Restore history   t Settings   Ctrl+F/PgDn Newer"
             } else {
-                "Start of available history   PgDn Newer   t Settings   n/N Unread"
+                "Start of available history   Ctrl+F/PgDn Newer   t Settings   n/N Unread"
             }
         } else if self.editing && composer.is_some_and(|draft| !draft.attachments.is_empty()) {
             "↑ Messages   Enter Send   Ctrl+X Remove last image   Ctrl+V Paste   Esc Chats"
         } else if self.editing && has_reply {
             "↑ Messages   Enter Send   Ctrl+V Paste   Ctrl+R Clear reply   Esc Chats"
         } else if self.editing {
-            "↑ Messages   Enter Send   Ctrl+V Paste   Ctrl+B Sidebar   ← at start / Esc Chats"
+            "↑ Messages   Enter Send   Ctrl+V Paste   Alt+B Sidebar   ← at start / Esc Chats"
         } else if restore.request.is_some() {
             "Checking Messenger PIN…"
         } else if restore_offered {

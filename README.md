@@ -133,16 +133,17 @@ gossip
 | Key / Input | Action |
 | --- | --- |
 | `↑` / `↓` or `k` / `j` | Move between conversations |
-| `/` (from chat list) / `Ctrl+K` | Search conversations and contacts |
-| `Ctrl+F` (in a chat) / `/` (on a message) | Search messages in the current conversation |
+| `Ctrl+K` | Search conversations and contacts |
+| `/` (in a chat or on a message) | Search messages via the Messenger/Instagram API (`Tab` switches between this chat and all chats) |
 | `n` / `N` | Jump to next / previous unread conversation |
-| `Page Up` / `Page Down` | Scroll the current conversation (loads older history at the top) |
+| `Page Up` / `Ctrl+B` / `Page Down` / `Ctrl+F` | Scroll the current conversation one page (loads older history at the top) |
+| `G` / `gg` (while browsing messages) | Jump to the latest / oldest loaded messages |
 | `End` (browsing) / `Ctrl+End` (writing) | Jump to the latest messages |
 | `Enter`, `→`, or `i` | Focus the composer and start writing |
 | `Enter` (while writing) | Send message or queued clipboard images |
 | `Esc` | Leave composer (keeps draft) or step back one level |
 | `←` (at start of composer / while browsing messages) | Return to the chat list |
-| `b` (from chat list) / `Ctrl+B` | Toggle the conversations sidebar |
+| `b` (from chat list) / `Alt+B` | Toggle the conversations sidebar |
 | `t` (from chat list) | Open appearance & reaction settings |
 | `r` (in an encrypted Messenger chat) | Open Messenger 6-digit backup PIN prompt |
 | `q` (outside composer) | Quit Gossip |

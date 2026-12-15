@@ -212,6 +212,19 @@ impl History {
         }
     }
 
+    pub fn jump_to_oldest(&mut self) {
+        let Some((&first, _)) = self.messages.first_key_value() else {
+            return;
+        };
+        self.viewport.anchor = Some(LinePosition {
+            message: first,
+            row: 0,
+        });
+        self.viewport.scroll = 0;
+        self.at_start = false;
+        self.error = None;
+    }
+
     pub fn start_request(&mut self) {
         self.deleted.clear();
         self.error = None;
@@ -524,6 +537,26 @@ mod tests {
         );
         assert!(!history.has_newer);
         assert!(history.has_older);
+    }
+
+    #[test]
+    fn jumping_to_oldest_anchors_the_top_and_allows_paging_down() {
+        let mut history = History {
+            queued: None,
+            ..History::default()
+        };
+        history.accept_page(1, Page::Latest, page(1..=12, true));
+        assert_eq!(first_visible(&mut history, 3), Some(10));
+
+        history.jump_to_oldest();
+        assert_eq!(first_visible(&mut history, 3), Some(1));
+        assert!(history.viewport.at_top);
+
+        history.scroll(false, false);
+        assert_eq!(first_visible(&mut history, 3), Some(3));
+
+        history.jump_to_latest(false);
+        assert_eq!(first_visible(&mut history, 3), Some(10));
     }
 
     #[test]
