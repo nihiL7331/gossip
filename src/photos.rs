@@ -468,7 +468,10 @@ impl Photos {
                     let top = area.height.saturating_sub(protocol.size().height) / 2;
                     (padding / 2, top as i16)
                 }
-                ImagePlacement::Avatar => (padding / 2, 0),
+                ImagePlacement::Avatar => {
+                    let top = area.height.saturating_sub(protocol.size().height) / 2;
+                    (padding / 2, top as i16)
+                }
             };
             let position = SignedPosition::from((x as i16, y));
             frame.render_widget(SlicedImage::new(protocol, position), area);

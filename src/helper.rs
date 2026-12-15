@@ -76,6 +76,7 @@ pub struct Conversation {
     pub read_outbox: i64,
     #[serde(default, deserialize_with = "reader_positions")]
     pub readers: HashMap<i64, i64>,
+    pub last_message: Option<Box<Message>>,
 }
 
 fn reader_positions<'de, D: Deserializer<'de>>(
@@ -102,6 +103,8 @@ pub struct Message {
     pub chat_id: i64,
     pub sender_id: Option<i64>,
     pub outgoing: bool,
+    #[serde(default)]
+    pub date: i64,
     #[serde(default)]
     pub edited: bool,
     #[serde(default)]

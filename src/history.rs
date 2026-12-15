@@ -386,6 +386,7 @@ mod tests {
                     chat_id: 1,
                     sender_id: None,
                     outgoing: false,
+                    date: 0,
                     edited: false,
                     history: false,
                     deletable: false,

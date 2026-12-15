@@ -10,6 +10,7 @@ use std::{
         Range,
     },
     path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use crossterm::{
@@ -28,7 +29,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, HighlightSpacing, List, ListState, Paragraph},
+    widgets::{Block, HighlightSpacing, List, ListItem, ListState, Paragraph},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -1351,6 +1352,9 @@ impl Chat {
                 chat.nickname = chat.nickname.as_deref().map(|name| clean(name, 255, false));
                 if let Some(room) = self.rooms.iter_mut().find(|room| room.id == chat.id) {
                     chat.read_outbox = chat.read_outbox.max(room.read_outbox);
+                    if chat.last_message.is_none() {
+                        chat.last_message = room.last_message.take();
+                    }
                     *room = chat;
                 } else {
                     self.rooms.push(chat);
@@ -1799,7 +1803,13 @@ impl Chat {
             Layout::horizontal([Constraint::Percentage(28), Constraint::Percentage(72)])
                 .areas(content);
         {
-            let avatars = photos.supports_images() && rooms.width >= 18;
+            const SIDEBAR_ITEM_ROWS: u16 = 2;
+            const AVATAR_WIDTH: u16 = 4;
+            let avatars = photos.supports_images() && rooms.width >= 20;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_secs() as i64);
+            let inner_width = usize::from(rooms.width.saturating_sub(4));
             let list = List::new(self.rooms.iter().map(|room| {
                 let name = room
                     .nickname
@@ -1810,13 +1820,27 @@ impl Chat {
                             .and_then(|id| self.usernames.get(&id).map(String::as_str))
                     })
                     .unwrap_or(&room.title);
-                sidebar_line(
-                    name,
-                    room.unread,
-                    usize::from(rooms.width.saturating_sub(4)),
-                    avatars,
-                    chrome.accent,
-                )
+                let time = room
+                    .last_message
+                    .as_deref()
+                    .map(|message| format_relative_time(message.date, now))
+                    .unwrap_or_default();
+                let preview = room
+                    .last_message
+                    .as_deref()
+                    .map(last_message_preview)
+                    .unwrap_or_default();
+                ListItem::new(vec![
+                    sidebar_line(
+                        name,
+                        &time,
+                        room.unread,
+                        inner_width,
+                        avatars,
+                        chrome.accent,
+                    ),
+                    sidebar_preview_line(&preview, inner_width, avatars, room.unread > 0),
+                ])
             }))
             .block(
                 Block::bordered()
@@ -1832,19 +1856,20 @@ impl Chat {
             .highlight_style(chrome.selection().add_modifier(Modifier::BOLD));
             frame.render_stateful_widget(list, rooms, &mut self.selected);
             self.pointer.sidebar = rooms;
-            let visible_rows = usize::from(rooms.height.saturating_sub(2));
+            let visible_items = usize::from(rooms.height.saturating_sub(2) / SIDEBAR_ITEM_ROWS);
             for (row, room) in self
                 .rooms
                 .iter()
                 .skip(self.selected.offset())
-                .take(visible_rows)
+                .take(visible_items)
                 .enumerate()
             {
+                let item_y = rooms.y + 1 + row as u16 * SIDEBAR_ITEM_ROWS;
                 let area = Rect::new(
                     rooms.x + 1,
-                    rooms.y + 1 + row as u16,
+                    item_y,
                     rooms.width.saturating_sub(2),
-                    1,
+                    SIDEBAR_ITEM_ROWS,
                 );
                 self.pointer.targets.push((area, Hit::Room(room.id)));
                 if self
@@ -1862,7 +1887,7 @@ impl Chat {
                 {
                     photos.draw_avatar(
                         frame,
-                        Rect::new(rooms.x + 3, rooms.y + 1 + row as u16, 2, 1),
+                        Rect::new(rooms.x + 3, item_y, AVATAR_WIDTH, SIDEBAR_ITEM_ROWS),
                         photo.file_id,
                     );
                 }
@@ -2428,39 +2453,137 @@ impl Chat {
     }
 }
 
-fn sidebar_line(name: &str, unread: u64, width: usize, avatar: bool, accent: Color) -> Line<'_> {
-    let prefix = if avatar { "   " } else { "" };
+fn sidebar_line<'a>(
+    name: &'a str,
+    time: &str,
+    unread: u64,
+    width: usize,
+    avatar: bool,
+    accent: Color,
+) -> Line<'a> {
+    let prefix = if avatar { "     " } else { "" };
     let count = if unread == 0 {
         String::new()
     } else {
         unread.to_string()
     };
-    let count = if count.len() > width.saturating_sub(prefix.len()) {
+    let max_right = width.saturating_sub(prefix.len());
+    let count = if count.len() > max_right {
         ""
     } else {
         count.as_str()
     };
-    let available = width.saturating_sub(prefix.len() + count.len());
-    let name_width = available.saturating_sub(usize::from(!count.is_empty()));
+    let time_sep = if !time.is_empty() && !count.is_empty() {
+        1
+    } else {
+        0
+    };
+    let time = if !time.is_empty() && time.len() + time_sep + count.len() + 2 <= max_right {
+        time
+    } else {
+        ""
+    };
+    let time_sep = if !time.is_empty() && !count.is_empty() {
+        " "
+    } else {
+        ""
+    };
+    let right_len = time.len() + time_sep.len() + count.len();
+    let available = width.saturating_sub(prefix.len() + right_len);
+    let name_width = available.saturating_sub(usize::from(right_len > 0));
+    let (end, used) = truncate_to_width(name, name_width);
+    let mut spans = vec![Span::raw(prefix)];
+    let name_style = if unread > 0 {
+        Style::new().add_modifier(Modifier::BOLD)
+    } else {
+        Style::new()
+    };
+    spans.push(Span::styled(&name[..end], name_style));
+    spans.push(Span::raw(" ".repeat(available - used)));
+    if !time.is_empty() {
+        spans.push(Span::styled(
+            time.to_owned(),
+            Style::new().add_modifier(Modifier::DIM),
+        ));
+    }
+    if !time_sep.is_empty() {
+        spans.push(Span::raw(time_sep));
+    }
+    if !count.is_empty() {
+        spans.push(Span::styled(
+            count.to_owned(),
+            Style::new().fg(accent).add_modifier(Modifier::BOLD),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn sidebar_preview_line(preview: &str, width: usize, avatar: bool, unread: bool) -> Line<'static> {
+    let prefix = if avatar { "     " } else { "" };
+    let max_width = width.saturating_sub(prefix.len());
+    let (end, _) = truncate_to_width(preview, max_width);
+    let text = if end < preview.len() && max_width > 1 {
+        let (cut, _) = truncate_to_width(preview, max_width - 1);
+        format!("{}…", &preview[..cut])
+    } else {
+        preview[..end].to_owned()
+    };
+    let style = if unread {
+        Style::new()
+    } else {
+        Style::new().add_modifier(Modifier::DIM)
+    };
+    Line::from(vec![Span::raw(prefix), Span::styled(text, style)])
+}
+
+fn truncate_to_width(value: &str, max_width: usize) -> (usize, usize) {
     let mut used = 0;
     let mut end = 0;
-    for (index, grapheme) in name.grapheme_indices(true) {
+    for (index, grapheme) in value.grapheme_indices(true) {
         let next = used + Span::raw(grapheme).width();
-        if next > name_width {
+        if next > max_width {
             break;
         }
         used = next;
         end = index + grapheme.len();
     }
-    Line::from(vec![
-        Span::raw(prefix),
-        Span::raw(&name[..end]),
-        Span::raw(" ".repeat(available - used)),
-        Span::styled(
-            count.to_owned(),
-            Style::new().fg(accent).add_modifier(Modifier::BOLD),
-        ),
-    ])
+    (end, used)
+}
+
+fn format_relative_time(date: i64, now: i64) -> String {
+    if date <= 0 {
+        return String::new();
+    }
+    let age = now.saturating_sub(date);
+    if age < 60 {
+        "now".into()
+    } else if age < 3600 {
+        format!("{}m", age / 60)
+    } else if age < 86_400 {
+        format!("{}h", age / 3600)
+    } else if age < 7 * 86_400 {
+        format!("{}d", age / 86_400)
+    } else if age < 365 * 86_400 {
+        format!("{}w", age / (7 * 86_400))
+    } else {
+        format!("{}y", age / (365 * 86_400))
+    }
+}
+
+fn last_message_preview(message: &Message) -> String {
+    let snippet = if let Some(service) = &message.service {
+        clean(service, 84, false)
+    } else {
+        message_snippet(message)
+    };
+    if snippet.is_empty() {
+        return String::new();
+    }
+    if message.outgoing {
+        format!("You: {snippet}")
+    } else {
+        snippet
+    }
 }
 
 fn draw_action_items(
@@ -2799,6 +2922,7 @@ mod tests {
             chat_id: 1,
             sender_id: Some(1),
             outgoing: false,
+            date: 0,
             edited: false,
             history: false,
             deletable: false,
@@ -2860,19 +2984,29 @@ mod tests {
 
     #[test]
     fn sidebar_reserves_the_right_edge_for_unread_counts() {
-        let area = Rect::new(0, 0, 12, 1);
+        let area = Rect::new(0, 0, 16, 1);
         let mut buffer = Buffer::empty(area);
         Paragraph::new(sidebar_line(
             "かな 👋 longer name",
+            "5m",
             27,
-            12,
+            16,
             true,
             Color::Cyan,
         ))
         .render(area, &mut buffer);
-        assert_eq!(buffer[(3, 0)].symbol(), "か");
-        assert_eq!(buffer[(10, 0)].symbol(), "2");
-        assert_eq!(buffer[(11, 0)].symbol(), "7");
+        assert_eq!(buffer[(5, 0)].symbol(), "か");
+        assert_eq!(buffer[(11, 0)].symbol(), "5");
+        assert_eq!(buffer[(12, 0)].symbol(), "m");
+        assert_eq!(buffer[(14, 0)].symbol(), "2");
+        assert_eq!(buffer[(15, 0)].symbol(), "7");
+
+        assert_eq!(format_relative_time(1000, 1030), "now");
+        assert_eq!(format_relative_time(1000, 1300), "5m");
+        assert_eq!(format_relative_time(1000, 1000 + 7200), "2h");
+        assert_eq!(format_relative_time(1000, 1000 + 3 * 86_400), "3d");
+        let preview = sidebar_preview_line("You: Hello there friend!", 16, true, false);
+        assert_eq!(preview.to_string(), "     You: Hello…");
     }
 
     #[test]
@@ -2916,6 +3050,7 @@ mod tests {
                 chat_id: 1,
                 sender_id: None,
                 outgoing: true,
+                date: 0,
                 edited: false,
                 history: false,
                 deletable: true,
@@ -3009,6 +3144,7 @@ mod tests {
             unread: 0,
             read_outbox: 0,
             readers: HashMap::new(),
+            last_message: None,
         };
         let mut chat = Chat {
             rooms: vec![room],
