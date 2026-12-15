@@ -7,6 +7,7 @@ mod helper;
 mod history;
 mod links;
 mod photos;
+mod search;
 mod settings;
 mod shared_media;
 mod stories;

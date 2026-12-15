@@ -133,6 +133,8 @@ gossip
 | Key / Input | Action |
 | --- | --- |
 | `↑` / `↓` or `k` / `j` | Move between conversations |
+| `/` (from chat list) / `Ctrl+K` | Search conversations and contacts |
+| `Ctrl+F` (in a chat) / `/` (on a message) | Search messages in the current conversation |
 | `n` / `N` | Jump to next / previous unread conversation |
 | `Page Up` / `Page Down` | Scroll the current conversation (loads older history at the top) |
 | `End` (browsing) / `Ctrl+End` (writing) | Jump to the latest messages |

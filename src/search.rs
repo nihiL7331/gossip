@@ -1,0 +1,463 @@
+use std::{ops::Range, time::Duration};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    text::Span,
+    widgets::{ListState, Paragraph},
+};
+use serde::Deserialize;
+use tokio::time::Instant;
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::{
+    appearance::Chrome,
+    helper::{ConversationKind, Network},
+};
+
+const MAX_QUERY_BYTES: usize = 256;
+pub const CHANNEL_SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
+pub const MAX_SEARCH_PAGES: u8 = 10;
+
+/// Single-line, grapheme-aware search query input.
+#[derive(Default)]
+pub struct SearchInput {
+    text: String,
+    cursor: usize,
+}
+
+impl SearchInput {
+    #[cfg(test)]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn trimmed(&self) -> &str {
+        self.text.trim()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn edit(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if self.text.is_empty() {
+                    return false;
+                }
+                self.text.clear();
+                self.cursor = 0;
+                true
+            }
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if self.cursor == 0 {
+                    return false;
+                }
+                let start = self.previous_word();
+                self.remove(start, self.cursor);
+                true
+            }
+            KeyCode::Left if key.modifiers.is_empty() => {
+                self.cursor = self.previous();
+                false
+            }
+            KeyCode::Right if key.modifiers.is_empty() => {
+                self.cursor = self.next();
+                false
+            }
+            KeyCode::Home => {
+                self.cursor = 0;
+                false
+            }
+            KeyCode::End => {
+                self.cursor = self.text.len();
+                false
+            }
+            KeyCode::Backspace if self.cursor > 0 => {
+                self.remove(self.previous(), self.cursor);
+                true
+            }
+            KeyCode::Delete if self.cursor < self.text.len() => {
+                self.remove(self.cursor, self.next());
+                true
+            }
+            KeyCode::Char(ch)
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                ) && !ch.is_control() =>
+            {
+                self.insert(ch.encode_utf8(&mut [0; 4]))
+            }
+            _ => false,
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) -> bool {
+        let single_line: String = text
+            .chars()
+            .filter_map(|ch| match ch {
+                '\r' => None,
+                '\n' | '\t' => Some(' '),
+                ch if ch.is_control() => None,
+                ch => Some(ch),
+            })
+            .take(MAX_QUERY_BYTES + 1)
+            .collect();
+        self.insert(&single_line)
+    }
+
+    pub fn draw(&self, frame: &mut Frame<'_>, area: Rect, placeholder: &str, chrome: Chrome) {
+        if area.is_empty() {
+            return;
+        }
+        if self.text.is_empty() {
+            frame.render_widget(
+                Paragraph::new(Span::styled(placeholder, chrome.muted)),
+                area,
+            );
+            frame.set_cursor_position((area.x, area.y));
+            return;
+        }
+        let mut start = self.cursor;
+        let mut cursor_column = 0;
+        for (index, grapheme) in self.text[..self.cursor].grapheme_indices(true).rev() {
+            let width = Span::raw(grapheme).width();
+            if cursor_column + width >= usize::from(area.width) {
+                break;
+            }
+            start = index;
+            cursor_column += width;
+        }
+        frame.render_widget(Paragraph::new(&self.text[start..]), area);
+        frame.set_cursor_position((area.x + cursor_column as u16, area.y));
+    }
+
+    fn insert(&mut self, value: &str) -> bool {
+        if value.is_empty() || self.text.len() >= MAX_QUERY_BYTES {
+            return false;
+        }
+        let room = MAX_QUERY_BYTES - self.text.len();
+        let take = value
+            .char_indices()
+            .take_while(|&(index, ch)| index + ch.len_utf8() <= room)
+            .last()
+            .map_or(0, |(index, ch)| index + ch.len_utf8());
+        if take == 0 {
+            return false;
+        }
+        self.text.insert_str(self.cursor, &value[..take]);
+        self.set_cursor(self.cursor + take);
+        true
+    }
+
+    fn remove(&mut self, start: usize, end: usize) {
+        self.text.replace_range(start..end, "");
+        self.set_cursor(start);
+    }
+
+    fn previous(&self) -> usize {
+        self.text[..self.cursor]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(index, _)| index)
+    }
+
+    fn next(&self) -> usize {
+        self.text[self.cursor..]
+            .graphemes(true)
+            .next()
+            .map_or(self.cursor, |grapheme| self.cursor + grapheme.len())
+    }
+
+    fn previous_word(&self) -> usize {
+        let mut start = self.cursor;
+        let mut saw_non_space = false;
+        for (index, grapheme) in self.text[..self.cursor].grapheme_indices(true).rev() {
+            let is_space = grapheme.chars().all(char::is_whitespace);
+            if saw_non_space && is_space {
+                break;
+            }
+            if !is_space {
+                saw_non_space = true;
+            }
+            start = index;
+        }
+        start
+    }
+
+    fn set_cursor(&mut self, position: usize) {
+        self.cursor = self
+            .text
+            .grapheme_indices(true)
+            .find(|(index, _)| *index >= position)
+            .map_or(self.text.len(), |(index, _)| index);
+    }
+}
+
+/// Finds non-overlapping case-insensitive occurrences of `needle` in `haystack`,
+/// returning valid UTF-8 byte ranges into `haystack`.
+pub fn find_match_ranges(haystack: &str, needle: &str) -> Vec<Range<usize>> {
+    let needle_trimmed = needle.trim();
+    if needle_trimmed.is_empty() || haystack.is_empty() {
+        return Vec::new();
+    }
+    let needle_lower = needle_trimmed.to_lowercase();
+    if needle_lower.is_empty() {
+        return Vec::new();
+    }
+    let mut haystack_lower = String::with_capacity(haystack.len());
+    let mut byte_map: Vec<(usize, usize)> = Vec::with_capacity(haystack.len());
+    for (orig_start, ch) in haystack.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for lower in ch.to_lowercase() {
+            let mut buf = [0_u8; 4];
+            let encoded = lower.encode_utf8(&mut buf);
+            haystack_lower.push_str(encoded);
+            for _ in 0..encoded.len() {
+                byte_map.push((orig_start, orig_end));
+            }
+        }
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut pos = 0;
+    while let Some(found) = haystack_lower[pos..].find(&needle_lower) {
+        let match_start = pos + found;
+        let match_end = match_start + needle_lower.len();
+        let orig_start = byte_map[match_start].0;
+        let orig_end = byte_map[match_end - 1].1;
+        if let Some(last) = ranges.last_mut()
+            && orig_start < last.end
+        {
+            last.end = last.end.max(orig_end);
+        } else {
+            ranges.push(orig_start..orig_end);
+        }
+        pos = match_end;
+    }
+    ranges
+}
+
+pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    !find_match_ranges(haystack, needle).is_empty()
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct RemoteSearchHit {
+    pub chat_id: Option<i64>,
+    pub user_id: Option<i64>,
+    #[serde(default)]
+    pub title: String,
+    pub username: Option<String>,
+    pub kind: ConversationKind,
+}
+
+#[derive(Deserialize)]
+pub struct SearchReply {
+    #[serde(default)]
+    pub results: Option<Vec<RemoteSearchHit>>,
+}
+
+#[derive(Deserialize)]
+pub struct OpenDmReply {
+    pub chat_id: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteChannel {
+    pub network: Network,
+    pub chat_id: Option<i64>,
+    pub user_id: Option<i64>,
+    pub title: String,
+    pub username: Option<String>,
+    pub kind: ConversationKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChannelMatch {
+    Room(i64),
+    Remote(RemoteChannel),
+}
+
+pub struct ChannelSearch {
+    pub input: SearchInput,
+    pub selected: ListState,
+    pub remote: Vec<RemoteChannel>,
+    pub remote_query: String,
+    pub debounce: Option<Instant>,
+    pub pending_requests: Vec<(u64, Network, String)>,
+    pub opening_dm: Option<(u64, RemoteChannel)>,
+    pub error: Option<String>,
+}
+
+impl ChannelSearch {
+    pub fn new() -> Self {
+        let mut selected = ListState::default();
+        selected.select(Some(0));
+        Self {
+            input: SearchInput::default(),
+            selected,
+            remote: Vec::new(),
+            remote_query: String::new(),
+            debounce: None,
+            pending_requests: Vec::new(),
+            opening_dm: None,
+            error: None,
+        }
+    }
+
+    pub fn on_query_changed(&mut self) {
+        self.error = None;
+        self.opening_dm = None;
+        self.pending_requests.clear();
+        let trimmed = self.input.trimmed();
+        if trimmed != self.remote_query {
+            self.remote.clear();
+            self.remote_query.clear();
+        }
+        self.debounce = if trimmed.chars().count() >= 2 {
+            Some(Instant::now() + CHANNEL_SEARCH_DEBOUNCE)
+        } else {
+            None
+        };
+    }
+
+    pub fn select_step(&mut self, step: isize, len: usize) {
+        if len == 0 {
+            self.selected.select(None);
+            return;
+        }
+        let current = self.selected.selected().unwrap_or(0).min(len - 1);
+        let next = current.saturating_add_signed(step).min(len - 1);
+        self.selected.select(Some(next));
+    }
+
+    pub fn clamp_selection(&mut self, len: usize, reset: bool) {
+        if len == 0 {
+            self.selected.select(None);
+        } else if reset {
+            self.selected.select(Some(0));
+        } else {
+            let current = self.selected.selected().unwrap_or(0).min(len - 1);
+            self.selected.select(Some(current));
+        }
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.debounce.is_some() || !self.pending_requests.is_empty() || self.opening_dm.is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchPaging {
+    pub older: bool,
+    pub remaining_pages: u8,
+    pub anchor_match: Option<i64>,
+}
+
+pub struct MessageSearch {
+    pub input: SearchInput,
+    pub matches: Vec<i64>,
+    pub current: Option<usize>,
+    pub paging: Option<SearchPaging>,
+    pub feedback: Option<String>,
+}
+
+impl MessageSearch {
+    pub fn new() -> Self {
+        Self {
+            input: SearchInput::default(),
+            matches: Vec::new(),
+            current: None,
+            paging: None,
+            feedback: None,
+        }
+    }
+
+    pub fn current_id(&self) -> Option<i64> {
+        self.current.and_then(|idx| self.matches.get(idx).copied())
+    }
+
+    pub fn count_label(&self) -> String {
+        if self.input.trimmed().is_empty() {
+            return String::new();
+        }
+        if self.paging.is_some() {
+            return " Searching… ".into();
+        }
+        if self.matches.is_empty() {
+            return " No matches ".into();
+        }
+        let index = self.current.map_or(1, |idx| idx + 1);
+        format!(" {index}/{} ", self.matches.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn find_match_ranges_handles_unicode_and_expanding_lowercase() {
+        let text = "İSTANBUL coffee café COFFEE";
+        let ranges = find_match_ranges(text, "coffee");
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].clone()], "coffee");
+        assert_eq!(&text[ranges[1].clone()], "COFFEE");
+
+        let istanbul = find_match_ranges(text, "istanbul");
+        // Lowercasing 'İ' yields "i\u{307}"; ascii "istanbul" doesn't contain combining dot,
+        // so search for "i\u{307}stanbul" verifies byte mapping back into `text`.
+        assert!(istanbul.is_empty());
+        let dotted = find_match_ranges(text, "i\u{307}stan");
+        assert_eq!(dotted.len(), 1);
+        assert_eq!(&text[dotted[0].clone()], "İSTAN");
+    }
+
+    #[test]
+    fn find_match_ranges_is_non_overlapping_and_trimmed() {
+        let text = "aaaa";
+        let ranges = find_match_ranges(text, "  aa ");
+        assert_eq!(ranges, vec![0..2, 2..4]);
+    }
+
+    #[test]
+    fn search_input_supports_editing_word_delete_and_paste() {
+        let mut input = SearchInput::default();
+        assert!(input.paste("hello\nworld\r\tfoo"));
+        assert_eq!(input.text(), "hello world foo");
+
+        assert!(input.edit(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)));
+        assert_eq!(input.text(), "hello world ");
+
+        assert!(!input.edit(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)));
+        assert!(input.edit(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE)));
+        assert_eq!(input.text(), "ello world ");
+
+        assert!(input.edit(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn search_reply_deserializes_null_empty_and_results() {
+        let empty: SearchReply = serde_json::from_value(json!({})).unwrap();
+        assert!(empty.results.is_none());
+
+        let null_results: SearchReply = serde_json::from_value(json!({"results": null})).unwrap();
+        assert!(null_results.results.is_none());
+
+        let filled: SearchReply = serde_json::from_value(json!({
+            "results": [
+                {"chat_id": 8, "user_id": 2, "title": "Alice", "username": "alice", "kind": "dm"},
+                {"user_id": 6, "title": "Eve", "kind": "dm"}
+            ]
+        }))
+        .unwrap();
+        let results = filled.results.unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].chat_id, Some(8));
+        assert_eq!(results[1].chat_id, None);
+    }
+}

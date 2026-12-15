@@ -18,7 +18,7 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Network {
     Messenger,
@@ -89,7 +89,7 @@ fn reader_positions<'de, D: Deserializer<'de>>(
         .collect())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum ConversationKind {
     #[serde(rename = "dm")]
     Direct,

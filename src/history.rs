@@ -175,6 +175,14 @@ impl History {
         self.queued.is_some()
     }
 
+    pub fn has_older(&self) -> bool {
+        self.has_older
+    }
+
+    pub fn has_newer(&self) -> bool {
+        self.has_newer
+    }
+
     pub fn last_visible_message(&self) -> Option<i64> {
         self.viewport.last_visible.map(|position| position.message)
     }
