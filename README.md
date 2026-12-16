@@ -155,10 +155,11 @@ If a message fails to send, the draft remains in the composer so you can edit or
 
 From the composer, press `↑` to highlight messages in the timeline (`↑`/`↓` to move, `Enter` to open the action menu, `Esc` to back out):
 
+- **Select multiple** — Press `Space` (or `v`) on a highlighted message to mark it with `✓` and start a range selection; move `↑`/`↓` to extend or shrink the selection from that first message. Press `Space` or `v` again to finish the range, after which `↑`/`↓` moves freely and `Space`/`v` toggles individual messages. `Enter` opens actions that apply to all selected messages; `Esc` clears the selection. Selected messages can be reacted to together, and deleted together when every selected message is your own deletable message.
 - **Jump to reply** — On a message replying to another message, choose **Jump to reply** (or press `g` while highlighted, or click the `↪` quote line) to jump directly to the original message.
 - **Reply** — Returns to the composer with a quote (`Ctrl+R` clears the quote while keeping your draft).
-- **React** — Pick an emoji with `←`/`→` and press `Enter`, choose **Custom…** to type or paste an emoji, or **Remove** to clear your reaction. While a message is highlighted, keys `1`–`9` apply your configured quick reactions.
-- **Delete** — Unsend your own deletable messages (asks for confirmation).
+- **React** — Pick an emoji with `←`/`→` and press `Enter`, choose **Custom…** to type or paste an emoji, or **Remove** to clear your reaction. While a message is highlighted, keys `1`–`9` apply your configured quick reactions. With messages selected, reactions apply to every selected message.
+- **Delete** — Unsend your own deletable messages (asks for confirmation). With multiple messages selected, unsends them all when every selected message is your own deletable message.
 - **Open image** — View a photo fitted to the terminal (`Esc` returns to the message).
 - **Open link / Open Instagram** — Opens web links or Instagram permalinks via `xdg-open`.
 

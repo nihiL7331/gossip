@@ -1,6 +1,6 @@
 use std::{
     cmp::Reverse,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     env,
     error::Error,
     fs::OpenOptions,
@@ -259,7 +259,7 @@ impl TimelineRow {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MessageAction {
     Play,
     Listen,
@@ -291,6 +291,22 @@ struct MessageFocus {
     moving_older: Option<bool>,
     jumping_to: Option<JumpTarget>,
     feedback: Option<String>,
+    selected: BTreeSet<i64>,
+    selection_anchor: Option<i64>,
+}
+
+impl MessageFocus {
+    fn is_selecting(&self) -> bool {
+        !self.selected.is_empty()
+    }
+
+    fn targets(&self) -> Vec<i64> {
+        if self.is_selecting() {
+            self.selected.iter().copied().collect()
+        } else {
+            vec![self.id]
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -358,7 +374,7 @@ struct Chat {
     status: String,
     composers: HashMap<i64, Composer>,
     message_focus: Option<MessageFocus>,
-    message_request: Option<(u64, i64)>,
+    message_requests: Vec<(u64, i64)>,
     kitty_graphics: bool,
     ready_networks: [bool; 2],
     channel_search: Option<ChannelSearch>,
@@ -946,7 +962,7 @@ impl Chat {
                     self.message_search = None;
                     self.editing = true;
                     self.focus_message(id);
-                    self.set_message_action(self.message_actions(id).first().copied());
+                    self.set_message_action(self.focus_actions().first().copied());
                     return Ok(MouseUpdate::Redraw);
                 }
                 Some(Hit::Link(id, index)) => {
@@ -966,7 +982,7 @@ impl Chat {
                         {
                             Some(MessageAction::PickReaction(index))
                         } else {
-                            self.message_actions(focus.id).get(index).copied()
+                            self.focus_actions().get(index).copied()
                         };
                         if let Some(action) = action {
                             self.set_message_action(Some(action));
@@ -1070,12 +1086,76 @@ impl Chat {
             moving_older: None,
             jumping_to: None,
             feedback: None,
+            selected: BTreeSet::new(),
+            selection_anchor: None,
         });
+    }
+
+    fn move_focus_to(&mut self, id: i64) {
+        let anchor = self
+            .message_focus
+            .as_ref()
+            .and_then(|focus| focus.selection_anchor);
+        if let Some(focus) = &mut self.message_focus {
+            focus.id = id;
+            focus.action = None;
+            focus.moving_older = None;
+            focus.jumping_to = None;
+            focus.feedback = None;
+        } else {
+            self.focus_message(id);
+        }
+        if let Some(anchor) = anchor {
+            self.select_range(anchor, id);
+        }
+    }
+
+    fn select_range(&mut self, anchor: i64, target: i64) {
+        let low = anchor.min(target);
+        let high = anchor.max(target);
+        let selected: BTreeSet<i64> = self
+            .history
+            .messages
+            .range(low..=high)
+            .filter(|(_, message)| selectable(message))
+            .map(|(&id, _)| id)
+            .collect();
+        if let Some(focus) = &mut self.message_focus {
+            focus.selected = selected;
+        }
+    }
+
+    fn toggle_selection(&mut self, id: i64) {
+        if let Some(focus) = &mut self.message_focus {
+            if focus.selection_anchor.take().is_some() {
+                if focus.selected.len() == 1 && focus.id == id {
+                    focus.selected.clear();
+                }
+                focus.action = None;
+                focus.feedback = None;
+                return;
+            }
+            if focus.selected.is_empty() {
+                focus.selected.insert(id);
+                focus.selection_anchor = Some(id);
+            } else if !focus.selected.remove(&id) {
+                focus.selected.insert(id);
+            }
+            focus.action = None;
+            focus.feedback = None;
+        }
     }
 
     fn clear_message_focus(&mut self) {
         self.message_focus = None;
         self.history.stop_focusing_message();
+    }
+
+    fn focus_targets(&self) -> Vec<i64> {
+        self.message_focus
+            .as_ref()
+            .map(MessageFocus::targets)
+            .unwrap_or_default()
     }
 
     fn adjacent_message(&self, id: i64, older: bool) -> Option<i64> {
@@ -1104,7 +1184,7 @@ impl Chat {
             return;
         }
         if let Some(id) = self.adjacent_message(focus.id, older) {
-            self.focus_message(id);
+            self.move_focus_to(id);
         } else if self
             .history
             .request_more(older, self.pending_page().is_some())
@@ -1131,16 +1211,22 @@ impl Chat {
         let action = focus.action;
         let waiting_for_page = focus.moving_older.is_some() || focus.jumping_to.is_some();
         let jumping = focus.jumping_to.is_some();
+        let targets = focus.targets();
         let pressed = key.kind == KeyEventKind::Press;
-        let can_delete = self.can_delete(id);
-        let can_react = self.can_react(id);
+        let can_delete = self.can_delete_targets(&targets);
+        let can_react = self.can_react_targets(&targets);
         match (action, key.code) {
+            (None, KeyCode::Char(' ' | 'v'))
+                if pressed && !waiting_for_page && key.modifiers.is_empty() =>
+            {
+                self.toggle_selection(id);
+            }
             (None | Some(MessageAction::PickReaction(_)), KeyCode::Char(digit @ '1'..='9'))
                 if pressed && can_react && !waiting_for_page && key.modifiers.is_empty() =>
             {
                 let slot = (digit as usize) - ('1' as usize);
                 if let Some(emoji) = self.appearance.reactions.get(slot).cloned() {
-                    self.react(id, Some(&emoji), helper).await?;
+                    self.react_many(&targets, Some(&emoji), helper).await?;
                 }
             }
             (None, KeyCode::Up | KeyCode::Char('k')) => self.move_message(true),
@@ -1167,8 +1253,9 @@ impl Chat {
                 self.step_saved_search_hit(ch == 'N', helper).await?;
             }
             (None, KeyCode::Enter) if pressed && !waiting_for_page => {
-                let first = self.message_actions(id)[0];
-                self.set_message_action(Some(first))
+                if let Some(first) = self.focus_actions().first().copied() {
+                    self.set_message_action(Some(first));
+                }
             }
             (None, KeyCode::Esc) if jumping => {
                 if self.history.messages.contains_key(&id) {
@@ -1179,7 +1266,20 @@ impl Chat {
                     self.clear_message_focus();
                 }
             }
-            (None, KeyCode::Esc) => self.clear_message_focus(),
+            (None, KeyCode::Esc) => {
+                if self
+                    .message_focus
+                    .as_ref()
+                    .is_some_and(MessageFocus::is_selecting)
+                {
+                    if let Some(focus) = &mut self.message_focus {
+                        focus.selected.clear();
+                        focus.selection_anchor = None;
+                    }
+                } else {
+                    self.clear_message_focus();
+                }
+            }
             (None, KeyCode::Left) if key.modifiers.is_empty() => {
                 self.clear_message_focus();
                 self.editing = false;
@@ -1214,14 +1314,14 @@ impl Chat {
                 if pressed && can_react && valid_reaction(&self.reaction_input) =>
             {
                 let emoji = std::mem::take(&mut self.reaction_input);
-                self.react(id, Some(&emoji), helper).await?;
+                self.react_many(&targets, Some(&emoji), helper).await?;
             }
             (Some(_), KeyCode::Esc) => self.set_message_action(None),
             (
                 Some(MessageAction::PickReaction(index)),
                 KeyCode::Left | KeyCode::Up | KeyCode::Right | KeyCode::Down,
             ) => {
-                let last = self.reaction_choice_count(id) - 1;
+                let last = self.reaction_choice_count_for(&targets).saturating_sub(1);
                 let index = index.min(last);
                 let next = if matches!(key.code, KeyCode::Left | KeyCode::Up) {
                     index.saturating_sub(1)
@@ -1247,17 +1347,15 @@ impl Chat {
                 ),
                 KeyCode::Left | KeyCode::Up | KeyCode::Right | KeyCode::Down,
             ) => {
-                let actions = self.message_actions(id);
-                let current = actions
-                    .iter()
-                    .position(|choice| *choice == action)
-                    .unwrap_or(0);
-                let next = if matches!(key.code, KeyCode::Left | KeyCode::Up) {
-                    current.saturating_sub(1)
-                } else {
-                    (current + 1).min(actions.len() - 1)
-                };
-                self.set_message_action(Some(actions[next]));
+                let actions = self.focus_actions();
+                if let Some(current) = actions.iter().position(|choice| *choice == action) {
+                    let next = if matches!(key.code, KeyCode::Left | KeyCode::Up) {
+                        current.saturating_sub(1)
+                    } else {
+                        (current + 1).min(actions.len() - 1)
+                    };
+                    self.set_message_action(Some(actions[next]));
+                }
             }
             (
                 Some(
@@ -1325,7 +1423,7 @@ impl Chat {
             }
             (Some(MessageAction::Reply), KeyCode::Enter) if pressed => self.reply_to_message(id),
             (Some(MessageAction::React), KeyCode::Enter) if pressed && can_react => {
-                let current = self.own_reaction(id).and_then(|own| {
+                let current = self.common_own_reaction(&targets).and_then(|own| {
                     self.appearance
                         .reactions
                         .iter()
@@ -1334,13 +1432,13 @@ impl Chat {
                 self.set_message_action(Some(MessageAction::PickReaction(current.unwrap_or(0))));
             }
             (Some(MessageAction::PickReaction(index)), KeyCode::Enter) if pressed && can_react => {
-                let choice = index.min(self.reaction_choice_count(id) - 1);
+                let choice = index.min(self.reaction_choice_count_for(&targets).saturating_sub(1));
                 if choice == self.appearance.reactions.len() {
                     self.reaction_input.clear();
                     self.set_message_action(Some(MessageAction::CustomReaction));
                 } else {
                     let emoji = self.appearance.reactions.get(choice).cloned();
-                    self.react(id, emoji.as_deref(), helper).await?;
+                    self.react_many(&targets, emoji.as_deref(), helper).await?;
                 }
             }
             (Some(MessageAction::Delete), KeyCode::Enter) if pressed && can_delete => {
@@ -1348,15 +1446,17 @@ impl Chat {
             }
             (Some(MessageAction::ConfirmDelete), KeyCode::Char('y')) if pressed && can_delete => {
                 if let Some(room) = self.timeline {
-                    let request = helper
-                        .request(
-                            "delete",
-                            json!({
-                                "chat_id": room, "message_id": id,
-                            }),
-                        )
-                        .await?;
-                    self.message_request = Some((request, room));
+                    for target in &targets {
+                        let request = helper
+                            .request(
+                                "delete",
+                                json!({
+                                    "chat_id": room, "message_id": target,
+                                }),
+                            )
+                            .await?;
+                        self.message_requests.push((request, room));
+                    }
                     self.clear_message_focus();
                 }
             }
@@ -1396,6 +1496,8 @@ impl Chat {
                 moving_older: None,
                 jumping_to: None,
                 feedback: Some("Replied message is not available".into()),
+                selected: BTreeSet::new(),
+                selection_anchor: None,
             });
             return;
         }
@@ -1411,20 +1513,52 @@ impl Chat {
                 remaining_pages: MAX_JUMP_PAGES,
             }),
             feedback: (!can_page).then(|| "Replied message is not available".into()),
+            selected: BTreeSet::new(),
+            selection_anchor: None,
         });
     }
 
     fn can_delete(&self, id: i64) -> bool {
-        self.message_request.is_none()
-            && self
-                .history
-                .messages
-                .get(&id)
-                .is_some_and(|message| message.outgoing && message.deletable)
+        self.can_delete_targets(&[id])
+    }
+
+    fn can_delete_targets(&self, ids: &[i64]) -> bool {
+        self.message_requests.is_empty()
+            && !ids.is_empty()
+            && ids.iter().all(|id| {
+                self.history
+                    .messages
+                    .get(id)
+                    .is_some_and(|message| message.outgoing && message.deletable)
+            })
     }
 
     fn can_react(&self, id: i64) -> bool {
-        self.message_request.is_none() && self.history.messages.contains_key(&id)
+        self.can_react_targets(&[id])
+    }
+
+    fn can_react_targets(&self, ids: &[i64]) -> bool {
+        self.message_requests.is_empty()
+            && !ids.is_empty()
+            && ids.iter().all(|id| self.history.messages.contains_key(id))
+    }
+
+    fn focus_actions(&self) -> Vec<MessageAction> {
+        let Some(focus) = &self.message_focus else {
+            return Vec::new();
+        };
+        if !focus.is_selecting() {
+            return self.message_actions(focus.id);
+        }
+        let targets = focus.targets();
+        let mut actions = Vec::new();
+        if self.can_react_targets(&targets) {
+            actions.push(MessageAction::React);
+        }
+        if self.can_delete_targets(&targets) {
+            actions.push(MessageAction::Delete);
+        }
+        actions
     }
 
     fn message_actions(&self, id: i64) -> Vec<MessageAction> {
@@ -1513,25 +1647,52 @@ impl Chat {
             .map(|reaction| reaction.emoji.as_str())
     }
 
-    fn reaction_choice_count(&self, id: i64) -> usize {
-        self.appearance.reactions.len() + 1 + usize::from(self.own_reaction(id).is_some())
+    fn reaction_choice_count_for(&self, ids: &[i64]) -> usize {
+        self.appearance.reactions.len() + 1 + usize::from(self.targets_have_own_reaction(ids))
     }
 
-    async fn react(&mut self, id: i64, emoji: Option<&str>, helper: &mut Helper) -> io::Result<()> {
-        if let Some(room) = self.timeline
-            && !emoji
-                .zip(self.own_reaction(id))
-                .is_some_and(|(next, own)| same_emoji(next, own))
-        {
-            let request = helper
-                .request(
-                    "react",
-                    json!({"chat_id": room, "message_id": id, "emoji": emoji}),
-                )
-                .await?;
-            self.message_request = Some((request, room));
-            if let Some(composer) = self.composers.get_mut(&room) {
+    fn targets_have_own_reaction(&self, ids: &[i64]) -> bool {
+        ids.iter().any(|id| self.own_reaction(*id).is_some())
+    }
+
+    fn common_own_reaction(&self, ids: &[i64]) -> Option<&str> {
+        let mut own = ids.iter().map(|id| self.own_reaction(*id));
+        let first = own.next()??;
+        own.all(|reaction| reaction.is_some_and(|reaction| same_emoji(reaction, first)))
+            .then_some(first)
+    }
+
+    async fn react_many(
+        &mut self,
+        ids: &[i64],
+        emoji: Option<&str>,
+        helper: &mut Helper,
+    ) -> io::Result<()> {
+        if let Some(room) = self.timeline {
+            let pending: Vec<_> = ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    let own = self.own_reaction(*id);
+                    match emoji {
+                        Some(emoji) => !own.is_some_and(|own| same_emoji(emoji, own)),
+                        None => own.is_some(),
+                    }
+                })
+                .collect();
+            if !pending.is_empty()
+                && let Some(composer) = self.composers.get_mut(&room)
+            {
                 composer.error = None;
+            }
+            for id in pending {
+                let request = helper
+                    .request(
+                        "react",
+                        json!({"chat_id": room, "message_id": id, "emoji": emoji}),
+                    )
+                    .await?;
+                self.message_requests.push((request, room));
             }
         }
         self.set_message_action(None);
@@ -1558,13 +1719,14 @@ impl Chat {
     }
 
     fn finish_message_action(&mut self, reply: &helper::Reply) -> bool {
-        let Some((request, room)) = self.message_request else {
+        let Some(index) = self
+            .message_requests
+            .iter()
+            .position(|(request, _)| *request == reply.id)
+        else {
             return false;
         };
-        if reply.id != request {
-            return false;
-        }
-        self.message_request = None;
+        let (_, room) = self.message_requests.remove(index);
         if let Some(error) = &reply.error
             && self.rooms.iter().any(|chat| chat.id == room)
         {
@@ -2707,14 +2869,26 @@ impl Chat {
                     return false;
                 }
                 let loading = self.pending_page().is_some();
+                self.history.delete(message_ids.clone(), loading);
                 if self
                     .message_focus
                     .as_ref()
                     .is_some_and(|focus| message_ids.contains(&focus.id))
                 {
                     self.clear_message_focus();
+                } else if let Some(focus) = &mut self.message_focus {
+                    let had_selection = focus.is_selecting();
+                    if focus
+                        .selection_anchor
+                        .is_some_and(|anchor| message_ids.contains(&anchor))
+                    {
+                        focus.selection_anchor = None;
+                    }
+                    focus.selected.retain(|id| !message_ids.contains(id));
+                    if had_selection && !focus.is_selecting() {
+                        focus.action = None;
+                    }
                 }
-                self.history.delete(message_ids, loading);
             }
             helper::Event::Error { message } => {
                 self.status = clean(&message, 255, false);
@@ -2758,7 +2932,7 @@ impl Chat {
         {
             let id = focus.id;
             if let Some(next) = self.adjacent_message(id, older) {
-                self.focus_message(next);
+                self.move_focus_to(next);
             }
         }
         if let Some(mut focus) = self.message_focus.take() {
@@ -3318,6 +3492,11 @@ impl Chat {
                     .and_then(|hit| hit.message_id)
                     .filter(|id| self.history.messages.contains_key(id))
             });
+        let selected_ids = self
+            .message_focus
+            .as_ref()
+            .map(|focus| focus.selected.clone())
+            .unwrap_or_default();
         let voice = shared_media.voice_progress();
         if inner.width > 0 && inner.height > 0 {
             let rows = match room {
@@ -3514,18 +3693,21 @@ impl Chat {
                 };
             let mut previews = Vec::new();
             let mut cards = Vec::new();
-            let mut selected_row = None;
+            let mut marker_rows: Vec<(i64, u16)> = Vec::new();
             let lines: Vec<_> = rows
                 .into_iter()
                 .enumerate()
                 .map(|(row, (position, item))| {
-                    let selected = focused == Some(position.message) && item.highlights();
+                    let highlights = item.highlights();
+                    let focused_highlight = focused == Some(position.message) && highlights;
+                    let selected_highlight = selected_ids.contains(&position.message) && highlights;
+                    let active = focused_highlight || selected_highlight;
                     let hovered = hovered == Some(position.message) && position.row != 0;
-                    if selected && selected_row.is_none() {
-                        selected_row = Some(row as u16);
+                    if active && !marker_rows.iter().any(|(id, _)| *id == position.message) {
+                        marker_rows.push((position.message, row as u16));
                     }
                     match item {
-                        TimelineRow::Bubble(BubbleRow { line, .. }) if selected => {
+                        TimelineRow::Bubble(BubbleRow { line, .. }) if active => {
                             line.patch_style(Modifier::REVERSED)
                         }
                         TimelineRow::Bubble(BubbleRow { line, .. }) if hovered => {
@@ -3555,7 +3737,7 @@ impl Chat {
                                     row as u16,
                                     offset,
                                     outgoing,
-                                    selected || hovered,
+                                    active || hovered,
                                     title,
                                 ));
                             }
@@ -3567,7 +3749,7 @@ impl Chat {
                                     position.message,
                                     row as u16,
                                     offset,
-                                    selected || hovered,
+                                    active || hovered,
                                 ));
                             }
                             Line::default()
@@ -3622,19 +3804,40 @@ impl Chat {
                     );
                 }
             }
-            if inner.width > photos::CARD_COLUMNS
-                && let Some(row) = selected_row
-                && let Some(message) = focused.and_then(|id| self.history.messages.get(&id))
-            {
-                let (x, symbol) = if message.outgoing {
-                    (inner.x, "▸")
-                } else {
-                    (inner.right() - 1, "◂")
-                };
-                frame.render_widget(
-                    Paragraph::new(Line::styled(symbol, Modifier::BOLD)),
-                    Rect::new(x, inner.y + row, 1, 1),
-                );
+            if inner.width > photos::CARD_COLUMNS {
+                for (id, row) in marker_rows {
+                    let Some(message) = self.history.messages.get(&id) else {
+                        continue;
+                    };
+                    let is_focused = focused == Some(id);
+                    let is_selected = selected_ids.contains(&id);
+                    let symbol = match (is_focused, is_selected) {
+                        (true, true) => "▣",
+                        (true, false) => {
+                            if message.outgoing {
+                                "▸"
+                            } else {
+                                "◂"
+                            }
+                        }
+                        (false, true) => "✓",
+                        (false, false) => continue,
+                    };
+                    let x = if message.outgoing {
+                        inner.x
+                    } else {
+                        inner.right() - 1
+                    };
+                    let style = if is_selected {
+                        Style::new().fg(chrome.accent).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().add_modifier(Modifier::BOLD)
+                    };
+                    frame.render_widget(
+                        Paragraph::new(Line::styled(symbol, style)),
+                        Rect::new(x, inner.y + row, 1, 1),
+                    );
+                }
             }
         }
         if composer_height > 0 {
@@ -3669,6 +3872,23 @@ impl Chat {
         }
         let send_error = composer.and_then(|composer| composer.error.as_deref());
         let restore_offered = self.in_encrypted_messenger_room() && restore.can_enter_pin();
+        let selection_hint = self
+            .message_focus
+            .as_ref()
+            .filter(|focus| focus.is_selecting())
+            .map(|focus| {
+                if focus.selection_anchor.is_some() {
+                    format!(
+                        "{} selected   ↑/↓ Extend   Space Finish   Enter Actions   Esc Clear",
+                        focus.selected.len()
+                    )
+                } else {
+                    format!(
+                        "{} selected   ↑/↓ Move   Space Toggle   Enter Actions   Esc Clear",
+                        focus.selected.len()
+                    )
+                }
+            });
         let footer_text = if restore.pin.is_some() {
             if restore.request.is_some() {
                 "Checking Messenger PIN…   Esc Close"
@@ -3710,21 +3930,25 @@ impl Chat {
                 None if focus.jumping_to.is_some() => "Jumping to replied message…   Esc Cancel",
                 None if focus.moving_older.is_some() => "Loading messages…   ← Chats   Esc Write",
                 None if self
-                    .message_request
-                    .is_some_and(|(_, room)| self.timeline == Some(room)) =>
+                    .message_requests
+                    .iter()
+                    .any(|(_, room)| self.timeline == Some(*room)) =>
                 {
                     "Updating message…"
                 }
                 None if focus.feedback.is_some() => {
                     focus.feedback.as_deref().expect("checked feedback")
                 }
+                None if selection_hint.is_some() => {
+                    selection_hint.as_deref().expect("checked selection hint")
+                }
                 None if self.reply_target(focus.id).is_some() => {
                     send_error.or(shared_media.status()).unwrap_or(
-                        "↑/↓ Messages   Enter Actions   g Jump to reply   ← Chats   Esc Write",
+                        "↑/↓ Messages   Space Select   Enter Actions   g Jump to reply   ← Chats   Esc Write",
                     )
                 }
                 None => send_error.or(shared_media.status()).unwrap_or(
-                    "↑/↓ Messages   Enter Actions   ← Chats   Esc Write   1–9 Quick react",
+                    "↑/↓ Messages   Space Select   Enter Actions   ← Chats   Esc Write   1–9 Quick react",
                 ),
             }
         } else if self.timeline.is_some_and(|room| clipboard.reading(room)) {
@@ -3793,9 +4017,15 @@ impl Chat {
             frame.render_widget(Paragraph::new(self.reaction_input.as_str()), inner);
             return Vec::new();
         }
+        let targets = self.focus_targets();
+        let targets = if targets.is_empty() {
+            vec![id]
+        } else {
+            targets
+        };
         if let MessageAction::PickReaction(index) = action {
-            let own = self.own_reaction(id);
-            let selected = index.min(self.reaction_choice_count(id) - 1);
+            let has_own = self.targets_have_own_reaction(&targets);
+            let selected = index.min(self.reaction_choice_count_for(&targets).saturating_sub(1));
             let mut items: Vec<_> = self
                 .appearance
                 .reactions
@@ -3807,7 +4037,10 @@ impl Chat {
                     } else {
                         Style::new()
                     };
-                    if own.is_some_and(|own| same_emoji(own, emoji)) {
+                    if targets.iter().any(|target| {
+                        self.own_reaction(*target)
+                            .is_some_and(|own| same_emoji(own, emoji))
+                    }) {
                         style = style.add_modifier(Modifier::UNDERLINED);
                     }
                     let label = if index < REACTION_KEYS {
@@ -3827,7 +4060,7 @@ impl Chat {
                     Style::new()
                 },
             ));
-            if own.is_some() {
+            if has_own {
                 let style = if selected == custom + 1 {
                     highlight
                 } else {
@@ -3838,10 +4071,15 @@ impl Chat {
             return draw_action_items(frame, inner, items, selected, self.pointer.position);
         }
         if action == MessageAction::ConfirmDelete {
-            frame.render_widget(Paragraph::new("Unsend this message for everyone?"), inner);
+            let prompt = if targets.len() > 1 {
+                format!("Unsend {} messages for everyone?", targets.len())
+            } else {
+                "Unsend this message for everyone?".into()
+            };
+            frame.render_widget(Paragraph::new(prompt), inner);
             return Vec::new();
         }
-        let actions = self.message_actions(id);
+        let actions = self.focus_actions();
         let link_count = actions
             .iter()
             .filter(|action| matches!(action, MessageAction::OpenLink(_)))
@@ -5860,6 +6098,162 @@ mod tests {
         assert_eq!(chat.message_focus.as_ref().map(|focus| focus.id), Some(5));
         assert!(chat.history.has_older());
         assert!(chat.history.has_newer());
+    }
+
+    #[test]
+    fn range_selection_extends_and_finishes_before_individual_toggles() {
+        let mut chat = Chat {
+            timeline: Some(1),
+            ..Chat::default()
+        };
+        chat.history.queued = None;
+        for id in [10, 11, 12, 13] {
+            chat.history.insert_live(
+                serde_json::from_value(json!({
+                    "id": id, "chat_id": 1, "outgoing": id != 11, "deletable": true, "text": "Message"
+                }))
+                .unwrap(),
+            );
+        }
+        chat.focus_message(12);
+        chat.toggle_selection(12);
+        assert_eq!(chat.focus_targets(), [12]);
+        assert_eq!(
+            chat.message_focus.as_ref().unwrap().selection_anchor,
+            Some(12)
+        );
+
+        chat.move_message(true);
+        assert_eq!(chat.message_focus.as_ref().unwrap().id, 11);
+        assert_eq!(chat.focus_targets(), [11, 12]);
+        chat.move_message(true);
+        assert_eq!(chat.message_focus.as_ref().unwrap().id, 10);
+        assert_eq!(chat.focus_targets(), [10, 11, 12]);
+
+        chat.move_message(false);
+        assert_eq!(chat.focus_targets(), [11, 12]);
+        chat.move_message(false);
+        assert_eq!(chat.focus_targets(), [12]);
+        chat.move_message(false);
+        assert_eq!(chat.message_focus.as_ref().unwrap().id, 13);
+        assert_eq!(chat.focus_targets(), [12, 13]);
+
+        chat.toggle_selection(13);
+        assert_eq!(chat.message_focus.as_ref().unwrap().selection_anchor, None);
+        assert_eq!(chat.focus_targets(), [12, 13]);
+
+        chat.move_message(true);
+        assert_eq!(chat.message_focus.as_ref().unwrap().id, 12);
+        assert_eq!(chat.focus_targets(), [12, 13]);
+        chat.move_message(true);
+        assert_eq!(chat.message_focus.as_ref().unwrap().id, 11);
+        chat.toggle_selection(11);
+        assert_eq!(chat.focus_targets(), [11, 12, 13]);
+        chat.toggle_selection(11);
+        assert_eq!(chat.focus_targets(), [12, 13]);
+
+        chat.clear_message_focus();
+        assert!(chat.message_focus.is_none());
+    }
+
+    #[test]
+    fn selection_actions_require_every_target_to_be_deletable() {
+        let mut chat = Chat {
+            timeline: Some(1),
+            ..Chat::default()
+        };
+        chat.history.queued = None;
+        for value in [
+            json!({"id": 10, "chat_id": 1, "outgoing": true, "deletable": true, "text": "One"}),
+            json!({"id": 11, "chat_id": 1, "outgoing": true, "deletable": true, "text": "Two"}),
+            json!({"id": 12, "chat_id": 1, "outgoing": false, "text": "Three"}),
+        ] {
+            chat.history
+                .insert_live(serde_json::from_value(value).unwrap());
+        }
+        chat.focus_message(10);
+        chat.toggle_selection(10);
+        assert_eq!(
+            chat.focus_actions(),
+            [MessageAction::React, MessageAction::Delete]
+        );
+
+        chat.move_message(false);
+        chat.toggle_selection(11);
+        assert_eq!(chat.focus_targets(), [10, 11]);
+        assert_eq!(
+            chat.focus_actions(),
+            [MessageAction::React, MessageAction::Delete]
+        );
+
+        chat.move_message(false);
+        chat.toggle_selection(12);
+        assert_eq!(chat.focus_targets(), [10, 11, 12]);
+        assert_eq!(chat.focus_actions(), [MessageAction::React]);
+    }
+
+    #[test]
+    fn deleting_a_selected_message_prunes_the_selection_and_clears_removed_focus() {
+        let mut chat = Chat {
+            timeline: Some(1),
+            ..Chat::default()
+        };
+        chat.history.queued = None;
+        for id in [10, 11] {
+            chat.history.insert_live(
+                serde_json::from_value(json!({
+                    "id": id, "chat_id": 1, "outgoing": true, "deletable": true, "text": "Message"
+                }))
+                .unwrap(),
+            );
+        }
+        chat.focus_message(10);
+        chat.toggle_selection(10);
+        chat.move_message(false);
+        chat.toggle_selection(11);
+        chat.move_message(true);
+        assert_eq!(chat.message_focus.as_ref().unwrap().id, 10);
+        assert_eq!(chat.focus_targets(), [10, 11]);
+
+        assert!(chat.update(helper::Event::MessageDeleted {
+            chat_id: 1,
+            message_ids: vec![11],
+        }));
+        assert_eq!(chat.focus_targets(), [10]);
+        assert!(!chat.history.messages.contains_key(&11));
+
+        assert!(chat.update(helper::Event::MessageDeleted {
+            chat_id: 1,
+            message_ids: vec![10],
+        }));
+        assert!(chat.message_focus.is_none());
+    }
+
+    #[test]
+    fn multi_message_reactions_track_common_ownership_and_removal() {
+        let mut chat = Chat::default();
+        for value in [
+            json!({
+                "id": 10, "chat_id": 1, "outgoing": false, "text": "One",
+                "reactions": [{"emoji": "❤", "count": 1, "mine": true}]
+            }),
+            json!({
+                "id": 11, "chat_id": 1, "outgoing": false, "text": "Two",
+                "reactions": [{"emoji": "❤️", "count": 1, "mine": true}]
+            }),
+            json!({"id": 12, "chat_id": 1, "outgoing": false, "text": "Three"}),
+        ] {
+            chat.history
+                .insert_live(serde_json::from_value(value).unwrap());
+        }
+        assert_eq!(chat.common_own_reaction(&[10, 11]), Some("❤"));
+        assert_eq!(chat.common_own_reaction(&[10, 12]), None);
+        assert!(chat.targets_have_own_reaction(&[10, 12]));
+        assert!(!chat.targets_have_own_reaction(&[12]));
+
+        let palette = chat.appearance.reactions.len();
+        assert_eq!(chat.reaction_choice_count_for(&[10, 11]), palette + 2);
+        assert_eq!(chat.reaction_choice_count_for(&[12]), palette + 1);
     }
 
     #[test]
